@@ -98,7 +98,9 @@ the wave drives the low-frequency response.
 | Script | Product | Purpose |
 |---|---|---|
 | `Aug2026_IV.py <run>` | `<run>-iv-plane.npz` | Plane of P26 sweeps (`lp_scope` C1 = I / 50 Ω, C4 = V), as `Vp`, `Te`, `ne` per position × sweep × antenna mode. Steps: removes the 188 kHz pickup with a one-period boxcar; fits each mode's shot-averaged current, plus every shot, using `langmuir.analyze_IV`; scales `ne` to the interferometer (phase_p29, y = 0 row). |
-| `Aug2026_IV_slider.py <run>` | `figures/<run>-iv-plane.html`, `.png` | Slider page (`viz.slider_html`). The slider scrubs time and the dropdown picks the antenna mode. Panels show ne, Te, Vp and their change from the last pre-burst sweep. |
+| `Aug2026_IV_errors.py <run>` | `<run>-iv-errors.npz`, `figures/<run>-iv-xline-y0-sweepNN.png` | Error estimates for the center traces, the figure's trace points and the y = 0 row. Statistical: standard error over each mode's shots. Systematic: refits with other fit settings (`langmuir.te_semilog`, `vp_tangent`), ne recalibrated for each; the dI/dV-peak Vp (`vp_didv`) is kept separate. The figure: Te, Vp, ne along y = 0 for one sweep, per mode. |
+| `Aug2026_IV_slider.py <run>` | `figures/<run>-iv-plane.html`, `.png` | Slider page (`viz.slider_html`). The slider scrubs time and the dropdown picks the antenna mode. Panels show ne, Te, Vp and their change from the last pre-burst sweep. With the errors file, the center plots on the page and the time traces in the PNG get error bars and a fit-choice band. |
+| `Aug2026_IV_fit_examples.py <run>` | `figures/<run>-lp-fit-examples-sweepNN-<mode>.png` | What the fitter saw at the trace points: I–V with ion baseline, semilog exponential fit, knee lines. Checks the refit against the saved plane. |
 
 Run 34 (P26, 37×37 plane at 1 cm, 9 shots/position):
 - **Coverage:** the scan stopped at y = −16 cm (1266 positions), and the last 10 shots are empty.
@@ -117,6 +119,11 @@ Run 34 (P26, 37×37 plane at 1 cm, 9 shots/position):
   - Vp rises in every mode.
   - The central density drop is local: averaged over r < 10 cm, ne changes by less than ±1 %.
   - Te barely changes.
+- **Fit uncertainty** (center, r ≤ 1.5 cm, all sweeps):
+  - **Statistical** (3 shots per mode): ~0.05 eV in Te, ~0.15 V in Vp, < 1 % in ne. Differences between modes and times are well above this.
+  - **Fit settings:** Te moves about ±3 eV with the fit window (2–15 % vs 10–50 % of the electron current), Vp −4/+7 V with the knee-line thresholds. Calibrated ne changes ≤ ~5 %, since the calibration absorbs most of it.
+  - **Vp definition:** the dI/dV peak sits ~18 V below the tangent intersection.
+  - So trends (Vp rising in the burst, Te flat, the AB central ne dip) are robust; absolute Te and Vp depend on the method.
 - **Caveats:**
   - **No antenna-off shots.** Every shot is A, B or AB, so burst effects are separated from slow discharge evolution only by timing. After the burst Vp stays ~3 V above its pre-burst value.
   - **Wave potential.** An oscillating 188 kHz plasma potential across the sheath can bias the time-averaged IV, i.e. Vp and Te.

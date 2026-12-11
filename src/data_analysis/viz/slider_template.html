@@ -41,6 +41,11 @@
   /* Second banner line: per-item text (channel descriptions), set apart from
      the run of key/value pairs above it. */
   .banner .detail { display: inline-block; margin-top: 0.25rem; opacity: 0.85; }
+  /* Reading notes: collapsed under the banner so the page opens on the data. */
+  .notes { font-size: 0.85rem; margin: -0.4rem 0 0.9rem; }
+  .notes summary { color: var(--muted); cursor: pointer; }
+  .notes ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
+  .notes li { margin: 0.15rem 0; }
   .warning {
     border-left: 4px solid var(--warn-edge);
     background: var(--warn-bg);
@@ -109,6 +114,15 @@
   /* The context figure is one wide plot of the whole record, not a panel in the
      grid: it is capped so a 1180px page does not stretch one trace edge to edge. */
   #context { max-width: 680px; margin: 0 0 1rem; }
+  /* Several context blocks (a list) sit side by side and wrap; one keeps the cap. */
+  #context.multi {
+    max-width: none;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 0.4rem 1rem;
+  }
+  #context figure { margin: 0; }
+  #context figcaption { font-size: 0.85rem; font-weight: 600; margin-bottom: 0.35rem; text-align: center; }
   #hover {
     color: var(--muted);
     font-size: 0.85rem;
@@ -122,12 +136,10 @@
 <main>
   <h1>__TITLE__</h1>
   <p class="banner">__BANNER__</p>
+  __NOTES__
   <p class="warning">__WARNING__</p>
 
-  <figure id="context" hidden>
-    <figcaption id="contextCaption"></figcaption>
-    <canvas id="contextCanvas"></canvas>
-  </figure>
+  <div id="context" hidden></div>
 
   <div class="controls">
     <label id="groupPick" hidden>__GROUP_LABEL__
@@ -925,19 +937,32 @@ function currentContext() {
   return currentGroup().context || DATA.context;
 }
 
-function drawContext(ctx) {
-  const c = currentContext();
+function drawContext(ctx, c) {
   if (!c) return;
   const xs = c.x.values;
   ctx.clearRect(0, 0, CANVAS_W, CONTEXT_CANVAS_H);
 
-  // isPlane false: a context trace is one curve, whatever the panels' geometry.
-  const acc = [Infinity, -Infinity];
-  for (const trace of c.traces) foldExtent(trace.values, acc, false);
-  let [lo, hi] = finishExtent(acc);
-  // A little headroom so the extremes are not drawn on the frame itself.
-  const margin = (hi - lo) * 0.06;
-  lo -= margin; hi += margin;
+  let lo, hi;
+  if (c.y.range) {
+    // A fixed extent: groups compared at one scale rather than each re-fitted.
+    [lo, hi] = c.y.range;
+  } else {
+    // isPlane false: a context trace is one curve, whatever the panels' geometry.
+    // Bands and error bars count toward the extent, so neither is clipped.
+    const acc = [Infinity, -Infinity];
+    for (const trace of c.traces) {
+      foldExtent(trace.values, acc, false);
+      if (trace.lo) { foldExtent(trace.lo, acc, false); foldExtent(trace.hi, acc, false); }
+      if (trace.err) {
+        foldExtent(trace.values.map((v, j) => v + trace.err[j]), acc, false);
+        foldExtent(trace.values.map((v, j) => v - trace.err[j]), acc, false);
+      }
+    }
+    [lo, hi] = finishExtent(acc);
+    // A little headroom so the extremes are not drawn on the frame itself.
+    const margin = (hi - lo) * 0.06;
+    lo -= margin; hi += margin;
+  }
 
   const xLo = xs[0], xHi = xs[xs.length - 1];
   const xSpan = (xHi - xLo) || 1;
@@ -974,9 +999,30 @@ function drawContext(ctx) {
   ctx.beginPath();
   ctx.rect(PAD.left, PAD.top, PLOT_W, CONTEXT_H);
   ctx.clip();
+  // Bands first, under every line: a band is a range the line sits inside.
+  c.traces.forEach((trace, i) => {
+    if (!trace.lo) return;
+    ctx.fillStyle = CONTEXT_COLORS[i % CONTEXT_COLORS.length] + "2e";   // ~18 % alpha
+    let run = [];
+    const flush = () => {
+      if (run.length > 1) {
+        ctx.beginPath();
+        run.forEach((j, n) => n ? ctx.lineTo(toX(xs[j]), toY(trace.hi[j]))
+                                : ctx.moveTo(toX(xs[j]), toY(trace.hi[j])));
+        for (let n = run.length - 1; n >= 0; n--) ctx.lineTo(toX(xs[run[n]]), toY(trace.lo[run[n]]));
+        ctx.closePath();
+        ctx.fill();
+      }
+      run = [];
+    };
+    for (let j = 0; j < xs.length; j++) {
+      if (isNum(trace.lo[j]) && isNum(trace.hi[j])) run.push(j); else flush();
+    }
+    flush();
+  });
   c.traces.forEach((trace, i) => {
     ctx.strokeStyle = CONTEXT_COLORS[i % CONTEXT_COLORS.length];
-    ctx.lineWidth = 1;
+    ctx.lineWidth = trace.err ? 1.5 : 1;
     ctx.beginPath();
     let pen = false;
     for (let j = 0; j < xs.length; j++) {
@@ -986,6 +1032,28 @@ function drawContext(ctx) {
       if (pen) ctx.lineTo(px, py); else { ctx.moveTo(px, py); pen = true; }
     }
     ctx.stroke();
+    if (trace.err) {
+      // Error bars with caps, and a dot at each sample so a bar shorter than the
+      // dot still reads as "measured here, and this precise".
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.lineWidth = 1.2;
+      for (let j = 0; j < xs.length; j++) {
+        const v = trace.values[j], e = trace.err[j];
+        if (!isNum(v)) continue;
+        const px = toX(xs[j]);
+        if (isNum(e) && e > 0) {
+          const y0 = toY(v - e), y1 = toY(v + e);
+          ctx.beginPath();
+          ctx.moveTo(px, y0); ctx.lineTo(px, y1);
+          ctx.moveTo(px - 3, y0); ctx.lineTo(px + 3, y0);
+          ctx.moveTo(px - 3, y1); ctx.lineTo(px + 3, y1);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(px, toY(v), 2.2, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    }
   });
   ctx.restore();
 
@@ -1000,17 +1068,29 @@ function drawContext(ctx) {
                i => CONTEXT_COLORS[i % CONTEXT_COLORS.length]);
 }
 
-const contextFigure = document.getElementById("context");
-const contextCaption = document.getElementById("contextCaption");
+const contextBox = document.getElementById("context");
 // Any context at all, bundle-level or on any group: a page whose groups each
 // carry their own has no DATA.context, and gating on that alone hid the figure.
 const HAS_CONTEXT = !!DATA.context || DATA.groups.some(g => g.context);
-const contextCtx = HAS_CONTEXT
-  ? document.getElementById("contextCanvas").getContext("2d")
-  : null;
-if (HAS_CONTEXT) {
-  contextFigure.hidden = false;
-  contextCtx.canvas.style.aspectRatio = `${CANVAS_W} / ${CONTEXT_CANVAS_H}`;
+// One <figure> per context block, rebuilt only when the count changes. A
+// block may be a single dict or a list of them (several quantities side by side).
+let contextCtxs = [];
+const asList = c => (c ? (Array.isArray(c) ? c : [c]) : []);
+function contextFigures(n) {
+  if (contextCtxs.length === n) return contextCtxs;
+  contextBox.replaceChildren();
+  contextCtxs = [];
+  for (let j = 0; j < n; j++) {
+    const fig = document.createElement("figure");
+    const cap = document.createElement("figcaption");
+    const canvas = document.createElement("canvas");
+    canvas.style.aspectRatio = `${CANVAS_W} / ${CONTEXT_CANVAS_H}`;
+    fig.append(cap, canvas);
+    contextBox.append(fig);
+    contextCtxs.push(canvas.getContext("2d"));
+  }
+  contextBox.classList.toggle("multi", n > 1);
+  return contextCtxs;
 }
 
 // ------------------------------------------------------------ panel assembly
@@ -1105,17 +1185,22 @@ function render() {
   // Independent of the frame index, but NOT of the group: repainted when the
   // canvas was resized (the only other thing that clears it) or when the
   // dropdown moved to a group with a different record.
-  if (contextCtx) {
-    const resized = resizeCanvas(contextCtx, CONTEXT_CANVAS_H);
+  if (HAS_CONTEXT) {
     const c = currentContext();
-    if (resized || c !== drawnContext) {
+    const blocks = asList(c);
+    // A group may legitimately have no context where others do; hide the box
+    // rather than leaving the previous group's record on screen.
+    contextBox.hidden = !blocks.length;
+    const ctxs = contextFigures(blocks.length);
+    const rebuilt = c !== drawnContext;
+    let resized = false;
+    for (const cx of ctxs) resized = resizeCanvas(cx, CONTEXT_CANVAS_H) || resized;
+    if (resized || rebuilt) {
       drawnContext = c;
-      contextCaption.textContent = (c && c.title) || "";
-      // A group may legitimately have no context where others do; clear the
-      // canvas rather than leaving the previous group's record on screen.
-      if (c) drawContext(contextCtx);
-      else contextCtx.clearRect(0, 0, CANVAS_W, CONTEXT_CANVAS_H);
-      contextFigure.hidden = !c;
+      blocks.forEach((b, j) => {
+        ctxs[j].canvas.previousSibling.textContent = b.title || "";
+        drawContext(ctxs[j], b);
+      });
     }
   }
 
@@ -1221,8 +1306,7 @@ document.addEventListener("keydown", e => {
 // render() alone would leave it in the old theme.
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   readThemeColors();
-  if (contextCtx) {
-    resizeCanvas(contextCtx, CONTEXT_CANVAS_H);
+  if (HAS_CONTEXT) {
     // Forget what was painted so render() repaints it in the new ink; drawing
     // here instead would be undone by render()'s own unchanged-context check.
     drawnContext = null;

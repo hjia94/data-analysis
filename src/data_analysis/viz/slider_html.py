@@ -130,14 +130,24 @@ Schema v1
             "title": "raw Isat, position 0",
             "x": {"label": "time", "unit": "ms", "values": (nt,) float},
             "y": {"label": "signal", "unit": "V"},
-            "traces": [{"name": "C2", "values": (nt,) float}],
+            "traces": [{"name": "C2", "values": (nt,) float,
+                        # optional, each (nt,) float:
+                        "err": ...,         # symmetric error bar (+-err)
+                        "lo": ..., "hi": ...}],  # shaded band lo..hi
             "span": [1.5, 5.0],             # optional shaded x-range
             "span_label": "FFT window",     # optional caption for the shading
         },
+        # ... or a LIST of such blocks, drawn side by side (several quantities
+        # against one x). "y" may carry "range": [lo, hi] to fix the extent,
+        # so switching groups compares at one scale instead of re-fitting it.
         "provenance": {"source": str, "params": {...},    # rendered as a banner
                        # optional second line, for per-item text too long to
                        # sit in the one-line params run:
-                       "details": [str] | {str: str} | str},
+                       "details": [str] | {str: str} | str,
+                       # optional reading notes, shown as a collapsed
+                       # bulleted list under the banner; an item is a str or
+                       # a (label, text) pair with the label in bold:
+                       "notes": [str | (str, str)]},
         "warning": str | None,              # optional caveat banner
     }
 
@@ -278,6 +288,10 @@ def _vector_spec(vectors):
     return {"step": int(vectors.get("step", 1))}
 
 
+#: Optional per-trace arrays of a context trace, shaped like its ``values``.
+CONTEXT_TRACE_ARRAYS = ("err", "lo", "hi")
+
+
 def _require_context(context, _require, where="context"):
     """Validate an optional ``context`` block (see the schema in the module doc).
 
@@ -288,7 +302,13 @@ def _require_context(context, _require, where="context"):
     """
     if context is None:
         return
-    _require(isinstance(context, dict), f"'{where}' must be a dict or absent")
+    if isinstance(context, (list, tuple)):
+        _require(len(context) > 0, f"'{where}' must be a non-empty list, a dict, or absent")
+        for j, c in enumerate(context):
+            _require(isinstance(c, dict), f"'{where}[{j}]' must be a dict")
+            _require_context(c, _require, f"{where}[{j}]")
+        return
+    _require(isinstance(context, dict), f"'{where}' must be a dict, a list of dicts, or absent")
     for key in ("x", "y"):
         entry = context.get(key)
         _require(isinstance(entry, dict), f"'{where}.{key}' must be a dict")
@@ -307,6 +327,18 @@ def _require_context(context, _require, where="context"):
         _require(values.shape == xs.shape,
                  f"'{where}.traces[{i}].values' has shape {values.shape}, "
                  f"but '{where}.x.values' has {xs.shape}")
+        for key in CONTEXT_TRACE_ARRAYS:
+            if trace.get(key) is not None:
+                extra = np.asarray(trace[key], float)
+                _require(extra.shape == xs.shape,
+                         f"'{where}.traces[{i}].{key}' has shape {extra.shape}, "
+                         f"but '{where}.x.values' has {xs.shape}")
+        _require(("lo" in trace) == ("hi" in trace),
+                 f"'{where}.traces[{i}]' needs both 'lo' and 'hi' for a band, or neither")
+    yrange = context["y"].get("range")
+    if yrange is not None:
+        _require(len(yrange) == 2 and float(yrange[0]) < float(yrange[1]),
+                 f"'{where}.y.range' must be [lo, hi] with lo < hi, got {yrange!r}")
 
     span = context.get("span")
     if span is not None:
@@ -801,6 +833,9 @@ def _context_payload(context):
     the curves element-wise in Python would cost thousands of interpreter
     round-trips to reach the same numbers.
     """
+    if isinstance(context, (list, tuple)):
+        return [_context_payload(c) for c in context]
+
     def curve(values):
         return _jsonable(np.round(np.asarray(values, float), PAYLOAD_DECIMALS))
 
@@ -812,8 +847,11 @@ def _context_payload(context):
                                           if k != "values"}))
     entry["x"]["values"] = curve(context["x"]["values"])
     entry["traces"] = [{**_round_floats(_jsonable(
-                            {k: v for k, v in trace.items() if k != "values"})),
-                        "values": curve(trace["values"])}
+                            {k: v for k, v in trace.items()
+                             if k != "values" and k not in CONTEXT_TRACE_ARRAYS})),
+                        "values": curve(trace["values"]),
+                        **{k: curve(trace[k]) for k in CONTEXT_TRACE_ARRAYS
+                           if trace.get(k) is not None}}
                        for trace in context["traces"]]
     return entry
 
@@ -863,6 +901,26 @@ def _banner_html(provenance):
     return html
 
 
+def _notes_html(provenance):
+    """``provenance['notes']`` -> a collapsed "Notes" list (escaped), or "".
+
+    For reading guidance too long for the banner: closed by default, so the
+    page opens on the data and the notes are one click away.
+    """
+    notes = (provenance or {}).get("notes")
+    if not notes:
+        return ""
+    items = []
+    for note in notes:
+        if isinstance(note, str):
+            items.append(f"<li>{escape(note)}</li>")
+        else:
+            label, text = note
+            items.append(f"<li><b>{escape(str(label))}</b> {escape(str(text))}</li>")
+    return ('<details class="notes"><summary>Notes</summary><ul>'
+            + "".join(items) + "</ul></details>")
+
+
 # =========================================================================== #
 #  Bundle round-trip -- a small standalone npz, never the experiment's data file
 # =========================================================================== #
@@ -891,15 +949,21 @@ def save_bundle(bundle, path):
     # The context block's curves are arrays too: left in the spine they would
     # serialize as JSON number lists, costing several times their npz size.
     # `tag` keys the arrays: "" for the bundle's, "_{g}" for a group's.
+    # A list of contexts keys each block as "{tag}_c{j}".
     def _split_context(context, tag=""):
+        if isinstance(context, (list, tuple)):
+            return [_split_context(c, f"{tag}_c{j}") for j, c in enumerate(context)]
         arrays[f"__context{tag}_x__"] = np.asarray(context["x"]["values"], float)
         entry = {k: v for k, v in context.items() if k not in ("x", "traces")}
         entry["x"] = {k: v for k, v in context["x"].items() if k != "values"}
         entry["traces"] = []
         for i, trace in enumerate(context["traces"]):
             arrays[f"__context{tag}_trace_{i}__"] = np.asarray(trace["values"], float)
+            for key in CONTEXT_TRACE_ARRAYS:
+                if trace.get(key) is not None:
+                    arrays[f"__context{tag}_trace_{i}_{key}__"] = np.asarray(trace[key], float)
             entry["traces"].append({k: v for k, v in trace.items()
-                                    if k != "values"})
+                                    if k != "values" and k not in CONTEXT_TRACE_ARRAYS})
         return entry
 
     if bundle.get("context"):
@@ -974,9 +1038,16 @@ def load_bundle(path):
             bundle["y"]["values"] = data["__y_values__"]
         def _fill_context(context, tag=""):
             """Reverse of save_bundle's _split_context, same array keys."""
+            if isinstance(context, list):
+                for j, c in enumerate(context):
+                    _fill_context(c, f"{tag}_c{j}")
+                return
             context["x"]["values"] = data[f"__context{tag}_x__"]
             for i, trace in enumerate(context["traces"]):
                 trace["values"] = data[f"__context{tag}_trace_{i}__"]
+                for key in CONTEXT_TRACE_ARRAYS:
+                    if f"__context{tag}_trace_{i}_{key}__" in data:
+                        trace[key] = data[f"__context{tag}_trace_{i}_{key}__"]
 
         if bundle.get("context"):
             _fill_context(bundle["context"])
@@ -1034,6 +1105,7 @@ def write_slider_html(bundle, out_path, save_bundle_npz=True):
         "__TITLE__": escape(bundle.get("title", "slider")),
         "__GROUP_LABEL__": escape(bundle.get("group_label") or "Channel"),
         "__BANNER__": _banner_html(bundle.get("provenance")),
+        "__NOTES__": _notes_html(bundle.get("provenance")),
         "__WARNING__": escape(bundle.get("warning") or ""),
         "__PAYLOAD__": _script_json(_payload(bundle)),
     }

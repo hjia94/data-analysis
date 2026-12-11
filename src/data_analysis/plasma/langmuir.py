@@ -580,8 +580,19 @@ def _plot_iv_diagnostics(V, I_raw, I_baseline, I_sub, isat_idx, V_fit, I_fit,
     plt.show()
 
 
-def analyze_IV(voltage, current, plot=False, label=""):
+def analyze_IV(voltage, current, plot=False, label="", details=False):
     """Analyze one IV curve; returns ``(Vp [V], Te [eV], ne [cm^-3])``.
+
+    ``details=True`` appends a fourth item, a dict of the intermediates the
+    fit was built from -- the sorted ``V``, the ion baseline ``I_baseline``,
+    the baseline-subtracted ``I_sub``, the exponential ``popt`` with its
+    ``V_fit``/``I_fit`` region, the transition and Esat lines ``c_trans`` /
+    ``d_esat`` with the points each was fitted to (``trans_voltage`` /
+    ``trans_current``, ``esat_volt`` / ``esat_curr``), the exponential
+    window's ``lower_idx``/``upper_idx`` into ``V``, ``I_esat`` and the
+    unclamped ``Te_fit``. Callers that test other fit choices on the same
+    curve (:func:`te_semilog`, :func:`vp_tangent`, :func:`vp_didv`) or draw
+    it start from these instead of re-deriving the baseline.
 
     ``ne`` is always a density (:func:`ne_from_esat`), never the raw Esat
     current density -- interferometer calibration scales this by a dimensionless
@@ -745,7 +756,95 @@ def analyze_IV(voltage, current, plot=False, label=""):
     # calibration has run -- calibration only rescales it.
     ne = float(ne_from_esat(I_esat, Te))
 
+    if details:
+        info = dict(V=V, I_raw=I_raw, I_baseline=I_baseline, I_sub=I_sub,
+                    isat_idx=isat_idx, V_fit=V_fit, I_fit=I_fit, popt=popt,
+                    lower_idx=lower_idx, upper_idx=upper_idx,
+                    c_trans=c_trans, d_esat=d_esat, I_esat=I_esat,
+                    trans_voltage=trans_voltage, trans_current=trans_current,
+                    esat_volt=esat_volt, esat_curr=esat_curr,
+                    Te_fit=Te_unclamped)
+        return (Vp, Te, ne, info)
     return (Vp, Te, ne)
+
+# ---------------------------------------------------------------------------
+# Alternative fit choices on one baseline-subtracted curve (``analyze_IV``'s
+# ``details``), for estimating how much Te and Vp depend on the fit settings.
+# ---------------------------------------------------------------------------
+
+def te_semilog(V, I_sub, lo, hi, Vp=np.nan, min_points=10):
+    """Te [eV] from a straight line on ln(I_sub) over ``lo``..``hi`` of max(I_sub).
+
+    ``V`` sorted ascending and ``I_sub`` the ion-baseline-subtracted current, as
+    in ``analyze_IV(..., details=True)``. Only points below a finite ``Vp`` are
+    used. ``nan`` with fewer than ``min_points`` points in the window.
+
+    ``analyze_IV`` itself fits an exponential in linear current over 5-30 %,
+    which weights the top of the window; a semilog line weights every point
+    alike, so the two differ by more than noise when the curve is not one
+    exponential. Moving the window (e.g. 2-15 % vs 10-50 %) gives the spread.
+    """
+    V, I_sub = np.asarray(V, float), np.asarray(I_sub, float)
+    mx = np.max(I_sub)
+    m = (I_sub > lo * mx) & (I_sub < hi * mx)
+    if np.isfinite(Vp):
+        m &= V < Vp
+    if m.sum() < min_points:
+        return np.nan
+    slope = np.polyfit(V[m], np.log(I_sub[m]), 1)[0]
+    return 1.0 / slope if slope > 0 else np.nan
+
+
+def vp_tangent(V, I_sub, trans=(TRANS_LOWER_PCT, TRANS_UPPER_PCT), esat=ESAT_THRESHOLD_PCT):
+    """``(Vp, I_esat)`` where the transition and Esat fit lines cross.
+
+    The same construction as ``analyze_IV`` section 5, with the thresholds as
+    arguments (fractions of max(I_sub)): the transition line through the
+    points from the first crossing of ``trans[0]`` to the last point below
+    ``trans[1]``, the Esat line through every point above ``esat``. The
+    defaults reproduce ``analyze_IV``'s Vp. ``(nan, nan)`` where it would
+    raise or reject the result (too few points, parallel lines, |Vp| >=
+    ``VP_MAX_V``, I_esat <= 0).
+    """
+    V, I_sub = np.asarray(V, float), np.asarray(I_sub, float)
+    mx = np.max(I_sub)
+    above = np.flatnonzero(I_sub > trans[0] * mx)
+    if above.size == 0:
+        return np.nan, np.nan
+    a = above[0]
+    below = np.flatnonzero(I_sub < trans[1] * mx)
+    b = below[-1] if below.size else len(I_sub) - 1
+    if a >= b:
+        b = min(len(V) - 1, a + MIN_STOP_IDX_GAP)
+    e = I_sub > esat * mx
+    if b - a < MIN_TRANS_POINTS or e.sum() < MIN_ESAT_POINTS:
+        return np.nan, np.nan
+    c = _apply_linear_fit(V[a:b], I_sub[a:b])
+    d = _apply_linear_fit(V[e], I_sub[e])
+    denom = c[0] - d[0]
+    if abs(denom) < DENOM_THRESHOLD:
+        return np.nan, np.nan
+    v = (d[1] - c[1]) / denom
+    i = float(np.polyval(d, v))
+    if abs(v) >= VP_MAX_V or i <= 0:
+        return np.nan, np.nan
+    return float(v), i
+
+
+def vp_didv(V, I_sub, sigma_V=1.5, dV=0.05):
+    """``(Vp, I at Vp)`` at the steepest point of the knee, max dI/dV.
+
+    ``I_sub`` is interpolated onto a uniform ``dV`` grid and smoothed with a
+    Gaussian of ``sigma_V`` volts before differentiating. A different
+    definition from the tangent intersection, not a variant of it: on run-34
+    data it sits ~18 V lower.
+    """
+    V, I_sub = np.asarray(V, float), np.asarray(I_sub, float)
+    g = np.arange(V.min(), V.max(), dV)
+    Ig = gaussian_filter1d(np.interp(g, V, I_sub), sigma_V / dV)
+    v = g[np.argmax(np.gradient(Ig, g))]
+    return float(v), float(np.interp(v, V, I_sub))
+
 
 def analyze_IV_safe(voltage, current, file_name="", verbose=False):
     """
