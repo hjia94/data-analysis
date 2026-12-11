@@ -5,7 +5,7 @@ shot average per antenna mode) for one sweep at the points in
 ``Aug2026_IV_slider.POINTS``, checks the result against the saved plane, and draws
 for each mode one figure with a row per point:
 
-- **I-V:** the mean before the boxcar, the single shots and their mean (what is
+- **I-V:** the current before the boxcar (against the smoothed V), the single shots and their mean (what is
   fitted), the ion-side linear baseline and its fit region.
 - **Semilog:** I - baseline, the 5-30 % region and the exponential fit -> Te.
 - **Knee:** the transition (40-60 %) and e-sat (> 80 %) lines; their crossing is Vp.
@@ -40,7 +40,7 @@ PAD = (150, 50)                     # points shown below / above the exponential
 
 
 def fit_point(run, shots, win, box, k, saved):
-    """Per mode: the fit with its intermediates, the single shots and the raw mean."""
+    """Per mode: the fit with its intermediates, the single shots and the raw mean (None: no shots)."""
     V, _ = run.channel(iv.CH_LP_V, shots=shots, scope_name=iv.LP_SCOPE)
     I, _ = run.channel(iv.CH_LP_I, shots=shots, scope_name=iv.LP_SCOPE)
     Ia, _ = run.channel(CH_I[0], shots=shots, scope_name="bdot_scope")
@@ -53,11 +53,14 @@ def fit_point(run, shots, win, box, k, saved):
     out = {}
     for name in MODES:
         sel = mode == name
+        if not sel.any():
+            out[name] = None
+            continue
         Vp, Te, ne, f = analyze_IV(Vs, Is[sel].mean(0), details=True)
         if not np.allclose((Vp, Te, ne), saved(name), equal_nan=True):
             raise SystemExit(f"mode {name}: refit {(Vp, Te, ne)} differs from the saved plane {saved(name)}")
         out[name] = dict(f=f, Vp=Vp, Te=Te, Vs=Vs, shots=Is[sel], nshot=int(sel.sum()),
-                         raw_V=np.asarray(V, float).mean(0)[a:b],
+                         raw_V=iv.smooth(V, box).mean(0)[a:b],
                          raw_I=(np.asarray(I, float) * scale)[sel][:, a:b].mean(0))
     return out
 
@@ -70,8 +73,7 @@ def draw_row(ax, d, ne, tag, shot_Te, shot_Vp):
     top = f["I_sub"].max() * mA
 
     a = ax[0]
-    o = np.argsort(d["raw_V"])
-    a.plot(d["raw_V"][o], d["raw_I"][o] * mA, color="0.75", lw=0.6, label="mean before boxcar (188 kHz pickup)")
+    a.plot(d["raw_V"], d["raw_I"] * mA, color="0.75", lw=0.6, label="current before boxcar (188 kHz pickup)")
     for n, s in enumerate(d["shots"]):
         a.plot(d["Vs"], s * mA, color="C0", lw=0.5, alpha=0.35, label="single shots" if n == 0 else None)
     a.plot(V, f["I_raw"] * mA, color="C0", lw=1.8, label=f"mean of {d['nshot']} shots (fitted)")
@@ -146,6 +148,11 @@ def main():
         for row, (i, per) in enumerate(data):
             d = per[name]
             x0, y0 = xy[i] + 0.0
+            if d is None:
+                ax[row, 0].set_title(f"({x0:g}, {y0:g}) cm: no {name} shots")
+                for A in ax[row, 1:]:
+                    A.axis("off")
+                continue
             sel = r["mode"][i] == name
             draw_row(ax[row], d, r["ne"][i, m, k], f"({x0:g}, {y0:g}) cm [{MARKERS[row % len(MARKERS)]}]",
                      r["shot_Te"][i, :len(sel), k][sel], r["shot_Vp"][i, :len(sel), k][sel])

@@ -86,6 +86,12 @@ def nearest_position(xy, p):
     return int(best), tied
 
 
+def edge_sweeps(r):
+    """Sweeps the burst switches on or off partway through: no single plasma state."""
+    b0, b1 = r["burst"]
+    return np.array([(a < b0 < c) or (a < b1 < c) for a, c in zip(r["t_start"], r["t_stop"])])
+
+
 #: center-trace error plots: (quantity in the errors file, label, unit, scale to page units)
 ERROR_PLOTS = (("ne", "ne", "1e12 cm^-3", 1e-12), ("Te", "Te", "eV", 1.0), ("Vp", "Vp", "V", 1.0))
 
@@ -94,16 +100,19 @@ def error_contexts(r, err):
     """Per-mode context lists: ne, Te, Vp at the center with error bars and a band.
 
     One y-range per quantity across all modes (from every band and bar), so the
-    dropdown compares modes at a fixed scale.
+    dropdown compares modes at a fixed scale. Sweeps the burst switches on or off
+    during are left out of the range, as in the PNG: one bad fit there would
+    flatten every plot.
     """
+    steady = ~edge_sweeps(r)
     t = r["t_mid"] * 1e3
     burst = r["burst"] * 1e3
     near = f"r ≤ {float(err['center_r_cm']):g} cm"
     ranges = {}
     for q, _, _, k in ERROR_PLOTS:
-        v, e = err[f"center_{q}"] * k, err[f"center_{q}_stat"] * k
-        lo = np.nanmin([np.nanmin(err[f"center_{q}_lo"] * k), np.nanmin(v - e)])
-        hi = np.nanmax([np.nanmax(err[f"center_{q}_hi"] * k), np.nanmax(v + e)])
+        v, e = err[f"center_{q}"][:, steady] * k, err[f"center_{q}_stat"][:, steady] * k
+        lo = np.nanmin([np.nanmin(err[f"center_{q}_lo"][:, steady] * k), np.nanmin(v - e)])
+        hi = np.nanmax([np.nanmax(err[f"center_{q}_hi"][:, steady] * k), np.nanmax(v + e)])
         pad = 0.05 * (hi - lo)
         ranges[q] = [float(lo - pad), float(hi + pad)]
     per_mode = []
@@ -132,14 +141,14 @@ def error_notes(err):
     lo = {q: med(c[q] - err[f"center_{q}_lo"]) for q in c}
     hi = {q: med(err[f"center_{q}_hi"] - c[q]) for q in c}
     return [
-        ("Plots above:", "dots with bars are the shot-to-shot error (about "
+        ("Error bars:", "shot-to-shot, about "
          f"{med(err['center_ne_stat'] / c['ne']) * 100:.1f} % in ne, {med(err['center_Te_stat']):.2f} eV in Te, "
-         f"{med(err['center_Vp_stat']):.2f} V in Vp, so mostly hidden by the dots). The shaded band is the "
-         "spread over other reasonable fit choices."),
-        ("Absolute values:", f"the fit choices move Te by about -{lo['Te']:.0f}/+{hi['Te']:.0f} eV and Vp by "
-         f"-{lo['Vp']:.0f}/+{hi['Vp']:.0f} V; taking Vp at the steepest point of the I-V knee instead gives "
-         f"about {-med(err['center_Vp_didv'] - c['Vp']):.0f} V lower. Differences between modes, times and "
-         "positions are much more certain than the absolute level."),
+         f"{med(err['center_Vp_stat']):.2f} V in Vp. Rough: only 3 shots per mode."),
+        ("Shaded band:", f"other fit settings: Te -{lo['Te']:.0f}/+{hi['Te']:.0f} eV, Vp -{lo['Vp']:.0f}/+{hi['Vp']:.0f} V. "
+         "Mostly a rounded I-V knee (wave potential, shot-to-shot jitter), so Te is an upper bound "
+         "(the low fit window is closest) and true Vp lies between the band and the "
+         f"steepest-slope value, ~{-med(err['center_Vp_didv'] - c['Vp']):.0f} V lower."),
+        ("Trends:", "differences between modes, times and positions are much more certain than absolute values."),
     ]
 
 
@@ -213,9 +222,7 @@ def figure(r, run, out, points=POINTS, err=None):
     if err is not None and not have_err:
         print("errors file has no matching trace points: time traces without error bars")
     trace_modes = [m for m, name in enumerate(r["modes"]) if name != "all"]   # per-antenna traces only
-    # sweeps that the burst turns on or off partway through (drawn hollow)
-    edge = np.array([(a < b0 < c) or (a < b1 < c) for a, c in zip(r["t_start"], r["t_stop"])
-                     for b0, b1 in [r["burst"]]])
+    edge = edge_sweeps(r)                       # drawn hollow
     fig, ax = plt.subplots(4, 3 + npt, figsize=(5 * (3 + npt), 16), constrained_layout=True)
     for row, (q, unit, cmap) in enumerate(FIELDS[:3]):
         frames, xs, ys = grid_frames(r["xy"][:, 0], r["xy"][:, 1], r[q][:, 0])

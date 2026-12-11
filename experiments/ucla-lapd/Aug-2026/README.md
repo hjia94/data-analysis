@@ -120,10 +120,10 @@ Run 34 (P26, 37×37 plane at 1 cm, 9 shots/position):
   - The central density drop is local: averaged over r < 10 cm, ne changes by less than ±1 %.
   - Te barely changes.
 - **Fit uncertainty** (center, r ≤ 1.5 cm, all sweeps):
-  - **Statistical** (3 shots per mode): ~0.05 eV in Te, ~0.15 V in Vp, < 1 % in ne. Differences between modes and times are well above this.
-  - **Fit settings:** Te moves about ±3 eV with the fit window (2–15 % vs 10–50 % of the electron current), Vp −4/+7 V with the knee-line thresholds. Calibrated ne changes ≤ ~5 %, since the calibration absorbs most of it.
-  - **Vp definition:** the dI/dV peak sits ~18 V below the tangent intersection.
-  - So trends (Vp rising in the burst, Te flat, the AB central ne dip) are robust; absolute Te and Vp depend on the method.
+  - **Statistical** (3 shots per mode): ~0.05 eV in Te, ~0.17 V in Vp, < 1 % in ne. Rough, since each SEM comes from 3 shots, but differences between modes and times are well above it.
+  - **Other fit settings:** Te −3/+3 eV (fit window 2–15 % vs 10–50 % of the electron current), Vp −4/+7 V (knee-line thresholds), calibrated ne ≤ ~5 %. The dI/dV-peak Vp is ~18 V below the tangent value.
+  - **This spread is mostly bias, not choice.** A rounded knee (the 188 kHz wave potential across the sheath, or shot-to-shot Vp jitter in the averaged curve) steepens the upper I-V. A 4 eV exponential smeared by 6 V of Vp jitter fits as 5.4 eV (pipeline), 4.5 (2–15 %), 6.4 (10–50 %), with the tangent Vp 5 V high and the dI/dV Vp 3 V low. So **Te is an upper bound, with the 2–15 % window closest**, and the true Vp lies between the dI/dV and tangent values.
+  - Trends (Vp rising in the burst, Te flat, the AB central ne dip) are robust.
 - **Caveats:**
   - **No antenna-off shots.** Every shot is A, B or AB, so burst effects are separated from slow discharge evolution only by timing. After the burst Vp stays ~3 V above its pre-burst value.
   - **Wave potential.** An oscillating 188 kHz plasma potential across the sheath can bias the time-averaged IV, i.e. Vp and Te.

@@ -3,25 +3,38 @@
 Two kinds, kept apart because they answer different questions:
 
 - **Statistical** (shot-to-shot): from the single-shot fits already saved by
-  ``Aug2026_IV.py``. Per position, the standard error over that mode's shots; the
-  center value is a median over the positions within ``CENTER_R_CM``, so its error
-  is taken as 1.2533 * sqrt(sum SEM_i^2) / n (the large-n standard error of a median,
-  with each position's own scatter). This is what limits comparisons between modes,
-  times and positions.
-- **Systematic** (fit choices): every sweep is refitted with the alternatives that
-  are as defensible as the pipeline's own choices, and the band is the range of
-  the resulting center values (pipeline included):
+  ``Aug2026_IV.py``. Per position, the standard error over that mode's shots. The
+  center value is a median over the positions within ``CENTER_R_CM``; its error is
+  the spread of that median when each position is moved by its own SEM
+  (:func:`median_error`, Monte Carlo). The closed form 1.2533 * sqrt(sum SEM^2) / n
+  assumes the positions share one true value; where they differ, the median follows
+  the middle position and its error approaches that position's own SEM. This is
+  what limits comparisons between modes, times and positions. Two limits: with 3
+  shots per mode each SEM is itself uncertain by ~50 %, and the bars describe
+  single-shot fits while the plotted value fits the shot-averaged curve (see below).
+- **Systematic** (fit settings): every sweep is refitted with other settings, and
+  the band is the range of the resulting values (pipeline included). On run 34 the
+  band is mostly a *bias*, not a free choice: anything that rounds the knee (the
+  188 kHz wave potential across the sheath, shot-to-shot Vp jitter in the averaged
+  curve) steepens the I-V's upper part. A Te = 4 eV exponential smeared by Gaussian
+  Vp jitter of 6 V gives 5.4 eV from the pipeline, 4.5 from the 2-15 % window and
+  6.4 from 10-50 %; the tangent Vp moves 5 V up and the dI/dV Vp 3 V down. So Te
+  is an upper bound with the 2-15 % window closest, and the true Vp lies between
+  the dI/dV-peak and tangent values. The settings:
   - Te: a straight line on ln(I - ion baseline) below Vp over 2-15 % and 10-50 % of
     the maximum electron current (the pipeline fits 5-30 % in linear current).
   - Vp: the tangent-intersection thresholds moved -- transition 30-50 % or 50-70 %
     (pipeline 40-60 %), e-sat > 70 % or > 90 % (pipeline > 80 %).
-  - ne: each of those six, recalibrated to the interferometer exactly as
+  - ne: each of those six, recalibrated to the interferometer as
     ``Aug2026_IV.calibrate`` does (one factor per sweep from the y = 0 row), so
-    only changes in the *profile shape* survive.
-  This moves the absolute level but largely cancels in comparisons made with one
-  method. A different Vp *definition* (the steepest point, max dI/dV) is reported
-  separately as ``center_Vp_didv`` / ``center_ne_didv`` rather than folded into
-  the band: it is a different quantity, about 18 V below the tangent intersection.
+    only changes in the *profile shape* survive. Every variant's chord integral
+    runs over the same x points (those where all variants fitted), so a variant
+    that fails where the pipeline doesn't is not given a smaller integral.
+  The band is drawn only where the pipeline value exists. Te alternatives are not
+  cut at ``TE_MAX_EV`` (the pipeline's sanity limit): at the center the 10-50 %
+  window gives ~11 eV almost everywhere, which is the bias above, not a failed fit.
+  The Vp at the steepest point (max dI/dV) is reported separately as
+  ``center_Vp_didv`` / ``row_Vp_didv``: ~18 V below the tangent intersection.
 
 The same statistical error and band are also stored, per position rather than as
 a median, for the summary figure's time-trace points (``Aug2026_IV_slider.POINTS``):
@@ -123,11 +136,29 @@ def position_job(args):
     return res
 
 
-def median_sem(sem):
-    """Standard error of a median over positions, each with its own SEM (positions on axis 0)."""
-    n = np.isfinite(sem).sum(0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(n > 0, 1.2533 * np.sqrt(np.nansum(sem ** 2, 0)) / n, np.nan)
+MC_DRAWS = 4000
+
+
+def median_error(vals, sem, draws=MC_DRAWS, seed=0):
+    """Standard deviation of the median over positions (axis 0) when each value moves by its SEM.
+
+    The positions are fixed, so they are not resampled: only the measurement noise
+    is drawn. A position without a SEM (< 2 shots fitted) is held at its value.
+    """
+    rng = np.random.default_rng(seed)
+    noise = np.where(np.isfinite(sem), sem, 0.0)
+    out = np.empty((draws,) + vals.shape[1:])
+    for d in range(draws):
+        out[d] = np.nanmedian(vals + noise * rng.standard_normal(vals.shape), axis=0)
+    with np.errstate(invalid="ignore"):
+        return np.nanstd(out, axis=0)
+
+
+def band(a, cols):
+    """(lo, hi) over the variant columns ``cols`` of ``a`` (last axis), NaN where the pipeline is."""
+    lo, hi = np.nanmin(a[..., cols], -1), np.nanmax(a[..., cols], -1)
+    ok = np.isfinite(a[..., 0])
+    return np.where(ok, lo, np.nan), np.where(ok, hi, np.nan)
 
 
 def main():
@@ -172,7 +203,9 @@ def main():
     # Recalibrate every variant the way Aug2026_IV.calibrate does.
     x = xy[row, 0]
     ne_all = res[[where[i] for i in row], 0, :, :, 2]          # (nrow, nsweep, NV), mode 'all'
-    L = np.array([[line_integral(ne_all[:, k, v], x) for v in range(NV)] for k in range(len(win))])
+    common = np.isfinite(ne_all).all(-1)                          # (nrow, nsweep): every variant fitted
+    L = np.array([[line_integral(ne_all[common[:, k], k, v], x[common[:, k]]) for v in range(NV)]
+                  for k in range(len(win))])
     fac = r["cal_factor"][:, None] * L[:, :1] / L               # (nsweep, NV)
     ne_cal = res[..., 2] * fac[None, None]                       # (npos, nmode, nsweep, NV)
 
@@ -182,14 +215,15 @@ def main():
     te_cols = [0, 1, 2]
     vp_cols = [0] + list(range(1 + len(TE_WINDOWS), 1 + len(TE_WINDOWS) + len(VP_THRESHOLDS)))
     ne_cols = list(range(NV - 1))                                # every variant but dI/dV
-    band = {"Te": te_cols, "Vp": vp_cols, "ne": ne_cols}
+    cols = {"Te": te_cols, "Vp": vp_cols, "ne": ne_cols}
 
     # Statistical: per-position SEM over that mode's shots, then the median's error.
     def sem_of(pos, q):
         """(npos, nmode, nsweep) standard error over each mode's shots."""
         e = np.full((len(pos), len(iv.MODES), len(win)), np.nan)
         for m, name in enumerate(iv.MODES):
-            sel = (r["mode"][pos] != "") if name == "all" else (r["mode"][pos] == name)
+            m_pos = r["mode"][pos]                                   # "" pads groups with fewer shots
+            sel = ((m_pos != "") & (m_pos != "off")) if name == "all" else (m_pos == name)
             vals = np.where(sel[..., None], r[f"shot_{q}"][pos], np.nan)         # (npos, nshot, nsweep)
             cnt = np.isfinite(vals).sum(1)
             with np.errstate(invalid="ignore", divide="ignore"):
@@ -197,7 +231,8 @@ def main():
             sem[cnt < 2] = np.nan
             e[:, m] = sem
         return e
-    stat = {q: median_sem(sem_of(near, q)) for q in ("Vp", "Te", "ne")}
+    stat = {q: median_error(a[ni, ..., 0], sem_of(near, q)) for q, a in
+            (("Vp", res[..., 0]), ("Te", res[..., 1]), ("ne", ne_cal))}
 
     save = dict(run=args.run, modes=r["modes"], t_mid=r["t_mid"], center_r_cm=CENTER_R_CM,
                 near=near, row=row, te_windows=np.array(TE_WINDOWS), vp_thresholds=np.array(VP_THRESHOLDS),
@@ -206,8 +241,7 @@ def main():
         c = center[q]
         save[f"center_{q}"] = c[..., 0]
         save[f"center_{q}_stat"] = stat[q]
-        save[f"center_{q}_lo"] = np.nanmin(c[..., band[q]], -1)
-        save[f"center_{q}_hi"] = np.nanmax(c[..., band[q]], -1)
+        save[f"center_{q}_lo"], save[f"center_{q}_hi"] = band(c, cols[q])
         save[f"center_{q}_variants"] = c
     pi = [where[i] for i in pts]
     point = {"Vp": res[pi, ..., 0], "Te": res[pi, ..., 1], "ne": ne_cal[pi]}    # (npt, nmode, nsweep, NV)
@@ -215,16 +249,14 @@ def main():
     for q in ("Vp", "Te", "ne"):
         save[f"point_{q}"] = point[q][..., 0]
         save[f"point_{q}_stat"] = sem_of(pts, q)
-        save[f"point_{q}_lo"] = np.nanmin(point[q][..., band[q]], -1)
-        save[f"point_{q}_hi"] = np.nanmax(point[q][..., band[q]], -1)
+        save[f"point_{q}_lo"], save[f"point_{q}_hi"] = band(point[q], cols[q])
     ri = [where[i] for i in row]
     along = {"Vp": res[ri, ..., 0], "Te": res[ri, ..., 1], "ne": ne_cal[ri]}     # (nrow, nmode, nsweep, NV)
     save["row_x"] = x
     for q in ("Vp", "Te", "ne"):
         save[f"row_{q}"] = along[q][..., 0]
         save[f"row_{q}_stat"] = sem_of(row, q)
-        save[f"row_{q}_lo"] = np.nanmin(along[q][..., band[q]], -1)
-        save[f"row_{q}_hi"] = np.nanmax(along[q][..., band[q]], -1)
+        save[f"row_{q}_lo"], save[f"row_{q}_hi"] = band(along[q], cols[q])
     save["row_Vp_didv"] = along["Vp"][..., -1]
     save["center_Vp_didv"] = center["Vp"][..., -1]
     save["center_ne_didv"] = center["ne"][..., -1]
