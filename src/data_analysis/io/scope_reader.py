@@ -46,7 +46,10 @@ import functools
 import numpy as np
 import h5py
 
-from .LeCroy_Scope_Header import LeCroy_Scope_Header
+from .LeCroy_Scope_Header import LeCroy_Scope_Header, WAVEDESC_SIZE
+
+# .trc layout: "#9" + 9-digit payload byte count, WAVEDESC, then samples.
+TRC_DATA_OFFSET = 11 + WAVEDESC_SIZE
 
 #======================================================================================
 # scope_io locator
@@ -122,34 +125,42 @@ def decode_header_info(hdr_bytes):
 
 #======================================================================================
 
+def _parse_trc_header(buf, file_path):
+	"""Validate and decode the header at the start of ``buf``; ``file_path`` is only for the error message."""
+	if len(buf) < TRC_DATA_OFFSET:
+		raise ValueError(f"File too short to contain a LeCroy WAVEDESC header: {file_path}")
+	if not buf.startswith(b'#9'):
+		raise SyntaxError('First two bytes are not #9')
+
+	header = decode_header_info(buf[11:TRC_DATA_OFFSET])
+	if header is None:
+		raise ValueError("Could not decode header information")
+	return header
+
+
+def read_trc_header(file_path):
+	"""Decoded WAVEDESC header of a ``.trc`` file, without reading the samples."""
+	with open(file_path, mode='rb') as file:
+		return _parse_trc_header(file.read(TRC_DATA_OFFSET), file_path)
+
+
+#======================================================================================
+
 def get_trigger_time(file_path):
 	"""Trigger time from a .trc header -> ``{'year', 'month', 'day', 'hour', 'minute', 'second'}``.
 
 	``year`` is the full year (e.g. 2026); ``second`` is fractional.
 	"""
-	
-	with open(file_path, mode='rb') as file:
-		file_content = file.read()
-	
-	first_11 = file_content[:11].decode()
-	if not first_11.startswith('#9'):
-		raise SyntaxError('First two bytes are not #9')
-	
-	hdr_bytes = file_content[11:11+346]
-	header = decode_header_info(hdr_bytes)
-	
-	if header is None:
-		raise ValueError("Could not decode header information")
-	
-	year = header.hdr.tt_year
-	month = header.hdr.tt_months
-	day = header.hdr.tt_days
-	hour = header.hdr.tt_hours
-	minute = header.hdr.tt_minute
-	second = header.hdr.tt_second
-	
-	
-	return {'year': year, 'month': month, 'day': day, 'hour': hour, 'minute': minute, 'second': second}
+	header = read_trc_header(file_path)
+
+	return {
+		'year': header.hdr.tt_year,
+		'month': header.hdr.tt_months,
+		'day': header.hdr.tt_days,
+		'hour': header.hdr.tt_hours,
+		'minute': header.hdr.tt_minute,
+		'second': header.hdr.tt_second,
+	}
 
 #======================================================================================
 
@@ -224,6 +235,76 @@ def read_trc_data(file_path, list_some_header_info=False):
 	print('Done')
 
 	return data, header.time_array # signal, time array
+
+def read_trc_raw_and_header(file_path):
+	"""``(raw, header)``: all samples as read-only unscaled ADC integers. Raises if the file is truncated."""
+	with open(file_path, mode='rb') as file:
+		file_content = file.read()
+
+	header = _parse_trc_header(file_content, file_path)
+	raw = np.frombuffer(file_content, dtype=_trc_sample_dtype(header), offset=TRC_DATA_OFFSET, count=header.num_samples)
+	return raw, header
+
+
+def _trc_sample_dtype(header):
+	if header.hdr.comm_type == 1:
+		return np.dtype('<i2')
+	if header.hdr.comm_type == 0:
+		return np.dtype('i1')
+	raise RuntimeError(f"Unsupported comm_type={header.hdr.comm_type}; expected 0 or 1")
+
+
+def scale_trc_raw(raw, header, dtype=np.float64):
+	"""ADC integers from :func:`read_trc_raw_and_header` -> volts, as a new array."""
+	out = raw.astype(dtype, copy=True)
+	out *= header.hdr.vertical_gain
+	out -= header.hdr.vertical_offset
+	return out
+
+
+def trc_clip_mask(raw, header):
+	"""True where a sample is within one ADC count of the header's min/max code.
+
+	A limit of the wrong sign (min >= 0, max <= 0) counts as unset and is ignored.
+	"""
+	mask = np.zeros(len(raw), dtype=bool)
+	if header.hdr.min_value < 0:
+		mask |= raw <= header.hdr.min_value + 1
+	if header.hdr.max_value > 0:
+		mask |= raw >= header.hdr.max_value - 1
+	return mask
+
+
+def read_trc_sampled_chunks(file_path, n_chunks=16, chunk_samples=32768, dtype=np.float64):
+	"""``(chunks_volts, header, n_clipped)`` from evenly spaced windows, seeking past the rest.
+
+	Traces shorter than ``n_chunks * chunk_samples`` (or ``n_chunks <= 1``) are read in
+	full, so the last chunk may be short. ``n_clipped`` covers only the samples read.
+	"""
+	chunks_volts = []
+	n_clipped = 0
+	with open(file_path, mode='rb') as file:
+		header = _parse_trc_header(file.read(TRC_DATA_OFFSET), file_path)
+		n_total = header.num_samples
+		if n_total <= 0:
+			return chunks_volts, header, n_clipped
+
+		raw_dtype = _trc_sample_dtype(header)
+		chunk_len = min(int(chunk_samples), n_total)
+		if n_total <= n_chunks * chunk_len or n_chunks <= 1:
+			starts = range(0, n_total, chunk_len)
+		else:
+			starts = np.linspace(0, n_total - chunk_len, n_chunks, dtype=int).tolist()
+
+		for start in starts:
+			file.seek(TRC_DATA_OFFSET + start * raw_dtype.itemsize)
+			buf = file.read(min(chunk_len, n_total - start) * raw_dtype.itemsize)
+			raw = np.frombuffer(buf, dtype=raw_dtype)
+			n_clipped += int(np.count_nonzero(trc_clip_mask(raw, header)))
+			chunks_volts.append(scale_trc_raw(raw, header, dtype=dtype))
+
+	return chunks_volts, header, n_clipped
+
 
 #======================================================================================
 def read_trc_data_simplified(file_path):

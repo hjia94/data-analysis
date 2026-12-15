@@ -122,7 +122,7 @@
 |---|---|---|
 | Interferometer-to-Langmuir absolute density calibration (chord-integral matching over a time window) | [`interferometer_calibration`](../../src/data_analysis/plasma/langmuir.py#L1197), [`calibrate_plasma_npz`](../../src/data_analysis/plasma/langmuir.py#L1260) | Jun-2026 — scales probe `n_e` to the line-integrated measurement |
 | Mach-probe area-ratio (κ) calibration from rotation runs | [`fit_calibration`](../../src/data_analysis/plasma/mach.py#L227) | Jun-2026 P33 6-tip; κ binds to the **probe**, so it carries across ports and campaigns |
-| Trigger-time alignment between instruments | [`compare_trigger_times`](../../src/data_analysis/io/scope_reader.py#L156) | Nov-2024 scope/camera sync |
+| Trigger-time alignment between instruments | [`compare_trigger_times`](../../src/data_analysis/io/scope_reader.py#L167) | Nov-2024 scope/camera sync |
 | Scope-time ↔ chamber-time mapping | [`scope_ms_to_chamber_s`](Aug-2025/tracking_utils.py#L88) | Aug-2025 x-ray/camera correlation |
 
 ## 11. Mach-probe flow estimation
