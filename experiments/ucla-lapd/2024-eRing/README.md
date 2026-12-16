@@ -11,6 +11,8 @@ the raw LeCroy ``.trc`` files on ``E:\`` with the Notion run logs under
 |------|---------|
 | [inventory_xray_bdot.py](inventory_xray_bdot.py) | Scans ``E:\x-ray``, ``E:\Bdot``, and ``E:\good_data`` (plus ``E:\magnetron`` and ``E:\fast_cam`` companions), reads ``.trc`` WAVEDESC headers, pairs X-ray and Bdot shots per day, attaches Notion run metadata, and writes ``paired_shots_inventory.csv``. |
 | [check_xray_bdot_data.py](check_xray_bdot_data.py) | Audits every paired X-ray + Bdot shot: checks ADC clipping, baseline/noise, discrete pulse counts vs. pile-up saturation, overlap with the Bdot acquisition window, dipole antenna monitor, and chunk-sampled Bdot RMS / whistler-band activity; writes ``xray_bdot_quality_check.csv``. |
+| [cache_bdot_spectrograms.py](cache_bdot_spectrograms.py) | Single-pass 100%-contiguous dual-band Bdot spectrogram builder (reusing ``data_analysis.signal.dual_band_spectrogram`` across all ``C1``–``C3`` channels and ``5/10/20 GS/s`` sampling rates) for every Bdot shot in the inventory; saves ``bdot_spectrograms_<subset>.npz`` + ``_index.csv``. Run ``check_xray_bdot_data.py`` first: its CSV supplies the X-ray metrics. |
+| [screen_bdot_anomalies.py](screen_bdot_anomalies.py) | Per-probe blind morphological spectrogram anomaly scorer (narrowband excess, coherent LF, whistler quench, template/rank-2 SVD residuals, optional cross-probe asymmetry), WT-vs-BG Fisher/MWU tests, X-ray Spearman correlations, and optional contact sheets. |
 
 Generated CSVs are written outside the repo via
 ``data_analysis.io.paths.output_path("2024-eRing", ...)``.
@@ -44,3 +46,16 @@ Generated CSVs are written outside the repo via
 
 Pass ``--dates 20241102 20241217`` to restrict to specific dates, or ``--skip-bdot``
 to audit X-ray traces only.
+
+### Contiguous Bdot spectrogram caching & per-probe anomaly screening
+
+Oct 28 – Nov 2 Bdot traces have three channels (`C1 = By` at P21 `(8, 0)`, `C2 = Bx`
+at P20 `(0, 0)`, `C3 = By` at P20 `(0, 0)` at `5 GS/s`), while Dec 17–18 runs have
+`C2` and `C3` (`5/10/20 GS/s`). `screen_bdot_anomalies.py` scores each probe/channel
+separately at fixed location and excludes moved-probe shots (Oct 28 `shot 0` at `x=30`,
+Oct 30 `dist_HV_scan`) and timestamp-mismatched/unpaired shots from run templates:
+
+```bash
+.venv/Scripts/python.exe experiments/ucla-lapd/2024-eRing/cache_bdot_spectrograms.py --subset octnov
+.venv/Scripts/python.exe experiments/ucla-lapd/2024-eRing/screen_bdot_anomalies.py --subset octnov --asym-pair C3 C1 --contact-sheets
+```

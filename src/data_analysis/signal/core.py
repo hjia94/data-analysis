@@ -11,7 +11,7 @@ Date: 2024-02-28
 from typing import NamedTuple
 
 import numpy as np
-from scipy import signal, ndimage
+from scipy import fft as sp_fft, ndimage, signal
 
 # np.trapz was renamed np.trapezoid in numpy 2.0 (np.trapz deprecated).
 # Prefer the new name, fall back for numpy < 2.0.
@@ -1144,3 +1144,108 @@ def dominant_frequency(stack, dt, fband=(1000.0, 15000.0), pad_factor=4,
     f_fwhm = float(f_right - f_left) if (np.isfinite(f_left) and np.isfinite(f_right)) else np.nan
 
     return DominantFreqResult(f_peak, f_fwhm, peak_snr, freq_hz, psd_mean, n_used)
+
+
+class DualBandSpectrogram(NamedTuple):
+    """dB values are 10*log10 of V^2 per FFT bin, not per Hz, so HF and LF levels are not comparable.
+
+    -240 dB means either no power or a frequency above the trace's Nyquist.
+    """
+
+    t_bins_s: np.ndarray  # (n_time,) bin centers
+    hf_freqs_hz: np.ndarray  # (n_hf,)
+    lf_freqs_hz: np.ndarray  # (n_lf,) bin centers
+    hf_db: np.ndarray  # (n_time, n_hf) float16, mean over sub-windows
+    lf_db: np.ndarray  # (n_time, n_lf) float16, max over the FFT bins in each LF bin
+    rms_v: np.ndarray  # (n_time,) about each time bin's mean
+    absmax_v: np.ndarray  # (n_time,)
+
+
+_POWER_FLOOR_V2 = 1e-24
+
+
+def _power_to_db(power_v2):
+    return 10.0 * np.log10(np.maximum(power_v2, _POWER_FLOOR_V2))
+
+
+def _one_sided_hann_power(seg):
+    """Mean-square V^2 per FFT bin along the last axis (at least 4 samples)."""
+    n = seg.shape[-1]
+    win = np.hanning(n).astype(np.float32)
+    sp = sp_fft.rfft(seg * win, axis=-1)
+    power = (sp.real * sp.real + sp.imag * sp.imag) / (n ** 2 * float(np.mean(win ** 2)))
+    power[..., 1:-1 if n % 2 == 0 else None] *= 2.0  # DC and Nyquist have no mirror bin
+    return power
+
+
+def dual_band_spectrogram(
+    signal_v,
+    dt,
+    t0=0.0,
+    n_time_bins=100,
+    hf_max_hz=2.5e9,
+    hf_df_target_hz=5.0e9 / 1024,
+    lf_fs_target_hz=100.0e6,
+    lf_max_hz=50.0e6,
+    lf_bin_hz=0.2e6,
+):
+    """Split a multi-GS/s trace into contiguous time bins, each with an HF Welch and an LF max-pooled spectrum.
+
+    FFT length scales with the sampling rate, so traces taken at different rates share
+    both frequency axes. Each time bin drops a tail shorter than one HF FFT (HF) or one
+    averaging block (LF).
+    """
+    v = np.asarray(signal_v, dtype=np.float32)
+    if v.ndim != 1:
+        raise ValueError(f"signal_v must be 1-D, got shape {v.shape}")
+    if dt <= 0:
+        raise ValueError(f"dt must be positive, got {dt}")
+    if n_time_bins < 1:
+        raise ValueError(f"n_time_bins must be >= 1, got {n_time_bins}")
+
+    fs = 1.0 / float(dt)
+    blen = len(v) // n_time_bins
+    nfft = int(round(fs / hf_df_target_hz))
+    dec = max(1, int(round(fs / lf_fs_target_hz)))
+    n_lf_pts = blen // dec
+    # A clamped FFT length would put its spectrum on the wrong hf_freqs_hz axis.
+    if not 4 <= nfft <= blen or n_lf_pts < 4:
+        raise ValueError(
+            f"{blen} samples per time bin at {fs:.3g} S/s cannot resolve "
+            f"hf_df_target_hz={hf_df_target_hz:.3g} and lf_fs_target_hz={lf_fs_target_hz:.3g}"
+        )
+
+    t_bins_s = float(t0) + (np.arange(n_time_bins, dtype=np.float64) + 0.5) * blen * float(dt)
+    v_td = v[: n_time_bins * blen].reshape(n_time_bins, blen)
+
+    n_hf_bins = int(np.floor(hf_max_hz / hf_df_target_hz)) + 1
+    hf_freqs_hz = np.arange(n_hf_bins, dtype=np.float32) * np.float32(hf_df_target_hz)
+    n_sub = blen // nfft
+    n_keep = min(n_hf_bins, nfft // 2 + 1)
+    rms_v = np.empty(n_time_bins, dtype=np.float32)
+    absmax_v = np.empty(n_time_bins, dtype=np.float32)
+    hf_db = np.full((n_time_bins, n_hf_bins), _power_to_db(0.0), dtype=np.float32)
+    # Per time bin: whole-trace temporaries would add several times the trace's size in memory.
+    for b, seg in enumerate(v_td):
+        rms_v[b] = np.sqrt(np.mean((seg - seg.mean()) ** 2))
+        absmax_v[b] = max(seg.max(), -seg.min())
+        hf_seg = seg[: n_sub * nfft]
+        sub = (hf_seg - hf_seg.mean()).reshape(n_sub, nfft)
+        hf_db[b, :n_keep] = _power_to_db(_one_sided_hann_power(sub).mean(axis=0)[:n_keep])
+
+    n_lf_bins = max(1, int(round(lf_max_hz / lf_bin_hz)))
+    lf_freqs_hz = (np.arange(n_lf_bins, dtype=np.float32) + np.float32(0.5)) * np.float32(lf_bin_hz)
+    vlf = v_td[:, : n_lf_pts * dec].reshape(n_time_bins, n_lf_pts, dec).mean(axis=2)
+    lf_power = _one_sided_hann_power(vlf - vlf.mean(axis=1, keepdims=True))
+    bin_idx = np.floor(sp_fft.rfftfreq(n_lf_pts, d=float(dt) * dec) / lf_bin_hz).astype(int)
+    lf_db = np.full((n_time_bins, n_lf_bins), _power_to_db(0.0), dtype=np.float32)
+    for k in range(n_lf_bins):
+        sel = bin_idx == k
+        if np.any(sel):
+            # Max, not mean: a narrow coherent line must survive the pooling.
+            lf_db[:, k] = _power_to_db(lf_power[:, sel].max(axis=1))
+
+    return DualBandSpectrogram(
+        t_bins_s, hf_freqs_hz, lf_freqs_hz,
+        hf_db.astype(np.float16), lf_db.astype(np.float16), rms_v, absmax_v,
+    )

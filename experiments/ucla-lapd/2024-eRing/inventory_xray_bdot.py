@@ -40,6 +40,11 @@ class RunRule(NamedTuple):
     uwave: str
     plasma: str
     notes: str
+    condition: str = "WT"  # tungsten target; "BG" (no target) or "KAPTON" otherwise
+    bg_shots: range = range(0)  # background shots taken inside a "WT" group
+
+    def shot_condition(self, shot_num: int) -> str:
+        return "BG" if shot_num in self.bg_shots else self.condition
 
 
 # Notion run notes by date. The first matching rule wins, so order matters.
@@ -58,7 +63,7 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
     "20241029": [
         RunRule(lambda d, p, n: "no-tungsten" in p,
                 "20241029_B400G800G_bg", "400G / 800G", "20-30 ms", "He 3kA 20ms",
-                "Background (no W); X-ray -1.2kV 50ohm X100 at 135cm"),
+                "Background (no W); X-ray -1.2kV 50ohm X100 at 135cm", "BG"),
         RunRule(lambda d, p, n: True,
                 "20241029_B400G800G_wt", "400G / 800G", "20-30 ms", "He 3kA 20ms",
                 "With W ball; X-ray -1.2kV 50ohm X100 at 135cm"),
@@ -69,7 +74,7 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
                 "good_data P30 W drop; X-ray -1.2kV 50ohm X100 at 135cm"),
         RunRule(lambda d, p, n: "no-tungsten" in p,
                 "20241030_bg", "380G / 800G or 500G / 1kG", "17-27 ms", "He 3kA 20ms",
-                "Background shot"),
+                "Background shot", "BG"),
         RunRule(lambda d, p, n: True,
                 "20241030_B500G1kG_dist_HV_scan", "500G / 1000G", "17-27 ms", "He 3kA 20ms",
                 "36: 1.2kV 135cm; 37-38: 1.2kV 200cm; 39: 1.1kV 135cm; 40: 1kV 300cm"),
@@ -80,13 +85,14 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
                 "good_data P30 W drop; 135cm with 2x3.2mm Cu"),
         RunRule(lambda d, p, n: "cal-tungsten" in p,
                 "20241031_cal_B380G800G", "380G / 800G", "17-27 ms", "He 3kA 20ms",
-                "Detector cal (00-04 wt noCu; 05-34 bg scan; 35-41 wt Cu; 42-45 wt noCu)"),
+                "Detector cal (00-04 wt noCu; 05-34 bg scan; 35-41 wt Cu; 42-45 wt noCu)",
+                bg_shots=range(5, 35)),
         RunRule(lambda d, p, n: "p24-example" in p,
                 "20241031_p24_example", "250G / 500G", "?", "He 3kA 20ms",
                 "Single P24 example shot (includes M3 math trace)"),
         RunRule(lambda d, p, n: "no-tungsten" in p,
                 "20241031_B250G500G_bg", "250G / 500G", "17-27 ms", "He 3kA 20ms",
-                "Background 135cm with Cu"),
+                "Background 135cm with Cu", "BG"),
         RunRule(lambda d, p, n: True,
                 "20241031_B250G500G_wt", "250G / 500G", "17-27 ms", "He 3kA 20ms",
                 "With W ball 135cm with Cu"),
@@ -94,7 +100,7 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
     "20241101": [
         RunRule(lambda d, p, n: "background" in d.lower(),
                 "20241101_good_B250G500G_P24_bg", "250G / 500G", "17-47 ms", "He 3kA 20ms",
-                "good_data P24 background (25-29)"),
+                "good_data P24 background (25-29)", "BG"),
         RunRule(lambda d, p, n: "He3kA_B250G500G" in d,
                 "20241101_good_B250G500G_P24_wt", "250G / 500G", "17-47 ms", "He 3kA 20ms",
                 "good_data P24 W drop at x=40cm (14-24)"),
@@ -114,13 +120,13 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
     "20241102": [
         RunRule(lambda d, p, n: "He3kA_B250G500G_pl0t20_uw15t35_P30" in d and "background" in d.lower(),
                 "20241102_good_B250G500G_uw15t35_P30_bg", "250G / 500G", "15-35 ms", "He 3kA 20ms",
-                "good_data P30 x=200cm background (00-05)"),
+                "good_data P30 x=200cm background (00-05)", "BG"),
         RunRule(lambda d, p, n: "He3kA_B250G500G_pl0t20_uw15t35_P30" in d,
                 "20241102_good_B250G500G_uw15t35_P30_wt", "250G / 500G", "15-35 ms", "He 3kA 20ms",
                 "good_data P30 x=200cm W drop (22-26)"),
         RunRule(lambda d, p, n: "He3kA_B250G500G_pl0t20_uw17t27_P30" in d and "background" in d.lower(),
                 "20241102_good_B250G500G_uw17t27_P30_bg", "250G / 500G", "17-27 ms", "He 3kA 20ms",
-                "good_data P30 x=200cm background (06-10)"),
+                "good_data P30 x=200cm background (06-10)", "BG"),
         RunRule(lambda d, p, n: "He3kA_B250G500G_pl0t20_uw17t27_P30" in d,
                 "20241102_good_B250G500G_uw17t27_P30_wt", "250G / 500G", "17-27 ms", "He 3kA 20ms",
                 "good_data P30 x=200cm W drop (11-20)"),
@@ -132,31 +138,32 @@ NOTION_NOTES: dict[str, list[RunRule]] = {
                 "P30 380G/800G at 120cm; no bg taken"),
         RunRule(lambda d, p, n: True,
                 "20241102_P30_x120_B250G500G", "250G / 500G", "17-27 ms", "He 3kA 20ms",
-                "03-15 saturates high E; 16-20 bg; 21 2xCu; 22-54 P30 x=120cm"),
+                "03-15 saturates high E; 16-20 bg; 21 2xCu; 22-54 P30 x=120cm",
+                bg_shots=range(16, 21)),
     ],
     "20241217": [
         RunRule(lambda d, p, n: "-d15ms" in p or "-d20ms" in p or n >= 57,
                 "20241217_kapton_B310G650G_filterBC", "310G / 650G", "15-45 ms", "He 4.6kA 20ms",
-                "P30 Kapton + Caltech X-ray cam (filter B/C); Notion: filenames messed up"),
+                "P30 Kapton + Caltech X-ray cam (filter B/C); Notion: filenames messed up", "KAPTON"),
         RunRule(lambda d, p, n: n >= 17,
                 "20241217_kapton_B325G1kG_filterAB", "325G / 1000G", "15-45 ms", "He 5.0kA 20ms",
-                "P30 Kapton + Caltech cam (17-29 filter A/B, 30-56 higher mag power)"),
+                "P30 Kapton + Caltech cam (17-29 filter A/B, 30-56 higher mag power)", "KAPTON"),
         RunRule(lambda d, p, n: True,
                 "20241217_kapton_B310G650G_nofilter", "310G / 650G", "15-45 ms", "He 4.6kA 20ms",
-                "P30 Kapton + Caltech cam initial 00-16; Notion: filenames messed up"),
+                "P30 Kapton + Caltech cam initial 00-16; Notion: filenames messed up", "KAPTON"),
     ],
     "20241218": [
         RunRule(lambda d, p, n: n >= 203,
                 "20241218_kapton_B310G650G_late_no_bdot", "310G / 650G", "15-45 ms", "He 5.0kA 20ms",
-                "Pinhole cam late shots; Notion: Bdot scope full, traces not saved"),
+                "Pinhole cam late shots; Notion: Bdot scope full, traces not saved", "KAPTON"),
         RunRule(lambda d, p, n: True,
                 "20241218_kapton_B310G650G_cam", "310G / 650G", "15-45 ms", "He 5.0kA 20ms",
-                "P30 Kapton + Caltech cam (filter C, filter B, pinhole)"),
+                "P30 Kapton + Caltech cam (filter C, filter B, pinhole)", "KAPTON"),
     ],
     "20241219": [
         RunRule(lambda d, p, n: True,
                 "20241219_kapton_RMF_Alfven", "310G / 650G?", "15-45 ms", "He 4.0kA 20ms",
-                "RMF Alfven launcher (87 kHz at 35ms); Bdot 100 MS/s LF window [-1,1]ms"),
+                "RMF Alfven launcher (87 kHz at 35ms); Bdot 100 MS/s LF window [-1,1]ms", "KAPTON"),
     ],
 }
 
@@ -436,8 +443,8 @@ def dipole_channel(x: ShotRecord, xray_ch: str) -> str | None:
 def build_inventory(dates_filter: set[str] | None = None) -> dict[str, Any]:
     """Discover and pair all 2024 X-ray and Bdot shots.
 
-    Each row holds the CSV columns plus the ``_xray_rec`` / ``_bdot_rec`` ShotRecords;
-    columns of a missing partner are absent.
+    Each row holds the CSV columns plus ``condition`` and the ``_xray_rec`` / ``_bdot_rec``
+    ShotRecords; columns of a missing partner are absent.
     """
     all_xrays = (
         _collect_trc_shots(XRAY_ROOT, is_xray=True)
@@ -468,10 +475,12 @@ def build_inventory(dates_filter: set[str] | None = None) -> dict[str, Any]:
         clock_offsets[d] = dt_clock
 
         for x, b, status, clock_err_s in day_rows:
-            info = _notion_info(d, x or b)
+            rec = x or b
+            info = _notion_info(d, rec)
             row: dict[str, Any] = {
                 "date": d,
                 "group": info.group,
+                "condition": info.shot_condition(int(rec.shot_num)),
                 "b_field": info.b_field,
                 "uwave": info.uwave,
                 "plasma": info.plasma,
