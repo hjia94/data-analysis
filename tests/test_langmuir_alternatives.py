@@ -36,6 +36,15 @@ def test_te_semilog_exact_on_exponential():
         assert langmuir.te_semilog(V, I_sub, lo, hi, Vp=VP) == pytest.approx(TE, rel=1e-6)
 
 
+def test_te_semilog_ignores_ion_side_noise():
+    # Noise above 2 % of max on the ion side must not enter the 2-15 % window:
+    # selecting every point in range gave ~37 eV here.
+    V = np.linspace(-60, 60, 3000)
+    I_sub = np.where(V < VP, IE0 * np.exp((V - VP) / TE), IE0)
+    I_sub = I_sub + np.random.default_rng(1).normal(0, 0.012 * IE0, V.size)
+    assert langmuir.te_semilog(V, I_sub, 0.02, 0.15, Vp=VP) == pytest.approx(TE, rel=0.15)
+
+
 def test_te_semilog_on_analyze_iv_curve(fit):
     # The ion baseline is fitted, not exact, so the low window drifts a little.
     Vp, _, _, f = fit

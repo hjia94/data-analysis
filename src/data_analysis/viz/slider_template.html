@@ -954,8 +954,14 @@ function drawContext(ctx, c) {
       foldExtent(trace.values, acc, false);
       if (trace.lo) { foldExtent(trace.lo, acc, false); foldExtent(trace.hi, acc, false); }
       if (trace.err) {
-        foldExtent(trace.values.map((v, j) => v + trace.err[j]), acc, false);
-        foldExtent(trace.values.map((v, j) => v - trace.err[j]), acc, false);
+        // Only where both are numbers: a missing sample is null, and in JS
+        // null + null is 0, which would stretch the axis down to zero.
+        trace.values.forEach((v, j) => {
+          const e = trace.err[j];
+          if (!isNum(v) || !isNum(e)) return;
+          if (v - e < acc[0]) acc[0] = v - e;
+          if (v + e > acc[1]) acc[1] = v + e;
+        });
       }
     }
     [lo, hi] = finishExtent(acc);

@@ -206,7 +206,12 @@ def main():
     common = np.isfinite(ne_all).all(-1)                          # (nrow, nsweep): every variant fitted
     L = np.array([[line_integral(ne_all[common[:, k], k, v], x[common[:, k]]) for v in range(NV)]
                   for k in range(len(win))])
-    fac = r["cal_factor"][:, None] * L[:, :1] / L               # (nsweep, NV)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fac = r["cal_factor"][:, None] * L[:, :1] / L           # (nsweep, NV)
+    # The pipeline keeps the plane's own factor: L[:, 0] / L[:, 0] is 1 where the
+    # common set has >= 2 points, but NaN where it does not, and the pipeline's ne
+    # must not vanish because some variant failed on that sweep.
+    fac[:, 0] = r["cal_factor"]
     ne_cal = res[..., 2] * fac[None, None]                       # (npos, nmode, nsweep, NV)
 
     ni = [where[i] for i in near]

@@ -772,12 +772,18 @@ def analyze_IV(voltage, current, plot=False, label="", details=False):
 # ``details``), for estimating how much Te and Vp depend on the fit settings.
 # ---------------------------------------------------------------------------
 
-def te_semilog(V, I_sub, lo, hi, Vp=np.nan, min_points=10):
+def te_semilog(V, I_sub, lo, hi, Vp=np.nan, min_points=10, sigma=SIGMA_GUIDE):
     """Te [eV] from a straight line on ln(I_sub) over ``lo``..``hi`` of max(I_sub).
 
     ``V`` sorted ascending and ``I_sub`` the ion-baseline-subtracted current, as
     in ``analyze_IV(..., details=True)``. Only points below a finite ``Vp`` are
     used. ``nan`` with fewer than ``min_points`` points in the window.
+
+    The window is one contiguous run just below the knee, found as
+    ``analyze_IV`` finds its own: on a copy smoothed by ``sigma`` points, the
+    first crossing of ``hi`` going up, then back down to the last point at or
+    below ``lo``. Selecting every point inside ``lo``..``hi`` instead would take
+    in ion-side noise above ``lo`` far from the knee and flatten the line.
 
     ``analyze_IV`` itself fits an exponential in linear current over 5-30 %,
     which weights the top of the window; a semilog line weights every point
@@ -786,12 +792,17 @@ def te_semilog(V, I_sub, lo, hi, Vp=np.nan, min_points=10):
     """
     V, I_sub = np.asarray(V, float), np.asarray(I_sub, float)
     mx = np.max(I_sub)
-    m = (I_sub > lo * mx) & (I_sub < hi * mx)
-    if np.isfinite(Vp):
-        m &= V < Vp
-    if m.sum() < min_points:
+    guide = gaussian_filter1d(I_sub, sigma) if sigma else I_sub
+    n = int(np.searchsorted(V, Vp)) if np.isfinite(Vp) else len(V)   # points with V < Vp
+    up = np.flatnonzero(guide[:n] >= hi * mx)
+    u = up[0] if up.size else n
+    down = np.flatnonzero(guide[:u] <= lo * mx)
+    l = down[-1] + 1 if down.size else 0
+    Vw, Iw = V[l:u], I_sub[l:u]
+    Vw, Iw = Vw[Iw > 0], Iw[Iw > 0]
+    if Vw.size < min_points:
         return np.nan
-    slope = np.polyfit(V[m], np.log(I_sub[m]), 1)[0]
+    slope = np.polyfit(Vw, np.log(Iw), 1)[0]
     return 1.0 / slope if slope > 0 else np.nan
 
 

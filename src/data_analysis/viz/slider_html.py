@@ -333,7 +333,9 @@ def _require_context(context, _require, where="context"):
                 _require(extra.shape == xs.shape,
                          f"'{where}.traces[{i}].{key}' has shape {extra.shape}, "
                          f"but '{where}.x.values' has {xs.shape}")
-        _require(("lo" in trace) == ("hi" in trace),
+        # Same rule as the payload, which keeps a key only when it is not None:
+        # a lone 'lo' would reach the page without its 'hi' and break the draw.
+        _require((trace.get("lo") is None) == (trace.get("hi") is None),
                  f"'{where}.traces[{i}]' needs both 'lo' and 'hi' for a band, or neither")
     yrange = context["y"].get("range")
     if yrange is not None:
