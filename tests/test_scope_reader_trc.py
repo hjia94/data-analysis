@@ -2,6 +2,7 @@
 
 import struct
 import numpy as np
+import pytest
 
 from data_analysis.io.LeCroy_Scope_Header import LeCroy_Scope_Header, WAVEDESC_FMT, WAVEDESC_SIZE
 from data_analysis.io.scope_reader import (
@@ -97,6 +98,18 @@ def test_read_trc_sampled_chunks_large_and_clipping(tmp_path):
     assert np.allclose(chunks_s[0], samples[:50] * 0.01)
     assert np.allclose(chunks_s[-1], samples[-50:] * 0.01)
     assert n_clipped_s == 3
+
+
+def test_truncated_trc_raises(tmp_path):
+    p = tmp_path / "C2--bdot--00005.trc"
+    _write_synthetic_trc(p, np.arange(1000, dtype=np.int16))
+    p.write_bytes(p.read_bytes()[:-1000])  # the second half of the samples is missing
+
+    with pytest.raises(ValueError):
+        read_trc_raw_and_header(p)
+    for kwargs in ({"n_chunks": 16, "chunk_samples": 400}, {"n_chunks": 4, "chunk_samples": 50}):
+        with pytest.raises(ValueError, match="Truncated"):
+            read_trc_sampled_chunks(p, **kwargs)
 
 
 def test_trc_clip_mask_ignores_unset_limits(tmp_path):

@@ -45,7 +45,14 @@ Generated CSVs are written outside the repo via
 ```
 
 Pass ``--dates 20241102 20241217`` to restrict to specific dates, or ``--skip-bdot``
-to audit X-ray traces only.
+to audit X-ray traces only. A partial run adds its filters to the default output name
+(``xray_bdot_quality_check_20241102_20241217_skip-bdot.csv``), so it never replaces the
+full run's CSV. ``--out`` overrides the name.
+
+- The scripts stop if ``E:\x-ray``, ``E:\Bdot`` or ``E:\good_data`` is missing, and never
+  replace a CSV with an empty one.
+- A shot with an unreadable header is skipped with a printed warning. A shot whose traces
+  fail in the audit gets status ``READ_ERROR`` and a message in ``read_error``.
 
 ### Contiguous Bdot spectrogram caching & per-probe anomaly screening
 
@@ -59,3 +66,23 @@ Oct 30 `dist_HV_scan`) and timestamp-mismatched/unpaired shots from run template
 .venv/Scripts/python.exe experiments/ucla-lapd/2024-eRing/cache_bdot_spectrograms.py --subset octnov
 .venv/Scripts/python.exe experiments/ucla-lapd/2024-eRing/screen_bdot_anomalies.py --subset octnov --asym-pair C3 C1 --contact-sheets
 ```
+
+- **Output names.** The cache adds non-default ``--dates``, ``--channels`` and
+  ``--n-time-bins`` to its names (``bdot_spectrograms_octnov_20241102_C3_50bins.npz``).
+  The screening names ``bdot_anomalies_<tag>.csv``, ``bdot_wt_vs_bg_<tag>.csv``,
+  ``bdot_xray_corr_<tag>.csv`` and ``contact_sheets/<tag>/`` after the cache it reads and
+  any ``--channels`` subset. With ``--out-csv``, all four follow that path instead.
+  ``--npz`` alone reads the ``_index.csv`` next to it.
+- **X-ray metrics.** The cache reads ``xray_bdot_quality_check.csv`` unless ``--qc-csv``
+  names another file, and warns with a count of paired shots that have no X-ray metrics there.
+- **Clipping.** A Bdot channel with more than ``CLIP_MAX_SAMPLES`` clipped samples gets
+  ``probe_flag`` ``CLIPPED``. It is still scored and listed, but not used for templates,
+  z-score references, WT/BG tests or X-ray correlations. X-ray shots with status
+  ``CLIPPED_ADC`` or ``SATURATED_PILEUP`` are left out of the correlations. The number of
+  shots removed is printed per run.
+- **Rank-2 residual.** ``pca2_dB`` scores each template shot against a basis fitted without it.
+- **LF band.** The LF spectrum is one FFT of each whole time bin, so time bins must be at
+  least ``1/lf_bin_hz`` (5 us) long.
+- **Oct 30.** This day has no WT/BG test: its background shots mix 380G/800G and 500G/1kG,
+  and which shots are which is not recorded. The screening prints every run with background
+  shots but no test.

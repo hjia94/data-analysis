@@ -24,8 +24,11 @@ SUBSET_DATES = {
 # Dec 19 is excluded: its Bdot traces are 100 MS/s, far below the HF band.
 SUBSET_DATES["all"] = SUBSET_DATES["octnov"] | SUBSET_DATES["dec"]
 
+DEFAULT_CHANNELS = {"octnov": ["C1", "C2", "C3"], "dec": ["C2", "C3"], "all": ["C1", "C2", "C3"]}
+DEFAULT_N_TIME_BINS = 100
+
 SHOT_KEY = ["bdot_dir", "bdot_prefix", "bdot_shot"]
-XRAY_COUNT_COLS = ["xray_n_pulses", "xray_bdot_win_pulses"]  # -1 = shot not in the quality check
+XRAY_COUNT_COLS = ["xray_n_pulses", "xray_bdot_win_pulses"]  # -1 = shot not in the quality check, or unreadable there
 XRAY_QC_COLS = [
     "xray_status", *XRAY_COUNT_COLS,
     "xray_t_peak_ms", "xray_t10_ms", "xray_t90_ms", "xray_area_Vs", "xray_area_frac_in_bdot",
@@ -63,6 +66,13 @@ def discover_bdot_shots(dates: set[str], qc_csv: str) -> tuple[pd.DataFrame, lis
     if os.path.exists(qc_csv):
         qc = pd.read_csv(qc_csv)[SHOT_KEY + XRAY_QC_COLS]
         df = df.merge(qc, on=SHOT_KEY, how="left", validate="one_to_one")
+        paired = df["pairing_status"] != "BDOT_ONLY"
+        n_blank = int((paired & df["xray_n_pulses"].isna()).sum())
+        if n_blank:
+            print(
+                f"WARNING: {n_blank} of {int(paired.sum())} paired shots have no X-ray metrics in {qc_csv} "
+                "(not audited, or unreadable there); their X-ray columns will be blank"
+            )
     else:
         print(f"WARNING: {qc_csv} not found; X-ray metrics will be blank")
         df = df.reindex(columns=[*df.columns, *XRAY_QC_COLS])
@@ -83,11 +93,16 @@ def _trace_spectrogram(path: str, n_time_bins: int) -> tuple[DualBandSpectrogram
         return None, -2, str(exc)
 
 
-def _cache_stem(subset: str, dates: set[str]) -> str:
-    """Cache filename stem; appends sorted dates when ``--dates`` overrides the subset."""
-    if dates == SUBSET_DATES[subset]:
-        return subset
-    return f"{subset}_{'_'.join(sorted(dates))}"
+def _cache_stem(subset: str, dates: set[str], channels: list[str], n_time_bins: int) -> str:
+    """Cache filename stem: the subset, plus the dates, channels and time bins that differ from its defaults."""
+    parts = [subset]
+    if dates != SUBSET_DATES[subset]:
+        parts += sorted(dates)
+    if set(channels) != set(DEFAULT_CHANNELS[subset]):
+        parts.append("-".join(sorted(channels)))
+    if n_time_bins != DEFAULT_N_TIME_BINS:
+        parts.append(f"{n_time_bins}bins")
+    return "_".join(parts)
 
 
 def build_cache(
@@ -99,7 +114,7 @@ def build_cache(
     qc_csv: str,
 ) -> None:
     t_start = time.time()
-    stem = _cache_stem(subset, dates)
+    stem = _cache_stem(subset, dates, channels, n_time_bins)
     df, channel_paths = discover_bdot_shots(dates, qc_csv)
     jobs = [
         (i, ci, paths[ch])
@@ -177,9 +192,9 @@ def main() -> None:
         "--dates",
         nargs="*",
         default=None,
-        help="YYYYMMDD dates to use instead of the subset's (appended to the cache filename stem to avoid overwriting the full subset)",
+        help="YYYYMMDD dates to use instead of the subset's (non-default dates, channels and time bins are added to the output names)",
     )
-    parser.add_argument("--n-time-bins", type=int, default=100)
+    parser.add_argument("--n-time-bins", type=int, default=DEFAULT_N_TIME_BINS)
     parser.add_argument("--out-dir", default=str(output_path("2024-eRing")), help="Output directory")
     parser.add_argument(
         "--qc-csv",
@@ -190,7 +205,7 @@ def main() -> None:
 
     build_cache(
         subset=args.subset,
-        channels=args.channels or (["C2", "C3"] if args.subset == "dec" else ["C1", "C2", "C3"]),
+        channels=args.channels or DEFAULT_CHANNELS[args.subset],
         n_time_bins=args.n_time_bins,
         out_dir=args.out_dir,
         dates=set(args.dates) if args.dates else SUBSET_DATES[args.subset],
