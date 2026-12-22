@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+import pytest
 
 _ERING_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "2024-eRing")
@@ -136,6 +138,114 @@ class Test2024ERingAudit(unittest.TestCase):
                 out = cxb.analyze_bdot_shot(rec)
                 self.assertAlmostEqual(out["bdot_max_rms_V"], expected_rms, delta=expected_rms * 0.01)
                 self.assertAlmostEqual(out["bdot_max_lf_rms_V"], expected_rms, delta=expected_rms * 0.01)
+
+
+XRAY_NAME = "C3--e-ring-wt-xray--{:05d}.trc"
+BDOT_NAME = "C3--e-ring-wt-bdot--{:05d}.trc"
+
+
+@pytest.fixture
+def data_drive(tmp_path, monkeypatch):
+    """Empty data folders in place of E:, and an output folder in place of the default one."""
+    roots = {}
+    for name, folder in (
+        ("XRAY_ROOT", "x-ray"), ("BDOT_ROOT", "Bdot"), ("GOOD_DATA_ROOT", "good_data"),
+        ("MAGNETRON_ROOT", "magnetron"), ("FASTCAM_ROOT", "fast_cam"),
+    ):
+        roots[name] = tmp_path / "drive" / folder
+        roots[name].mkdir(parents=True)
+        monkeypatch.setattr(ixb, name, str(roots[name]))
+    monkeypatch.setattr("data_analysis.io.paths.OUTPUT_ROOT", tmp_path / "out")
+    return roots
+
+
+def _add_paired_shots(roots, day: str, n_shots: int) -> None:
+    rng = np.random.default_rng(0)
+    for shot in range(n_shots):
+        when = (int(day[:4]), int(day[4:6]), int(day[6:]), 15, shot, 1.0)
+        for root, name in ((roots["XRAY_ROOT"], XRAY_NAME), (roots["BDOT_ROOT"], BDOT_NAME)):
+            samples = rng.normal(0.0, 500.0, 20_000).astype(np.int16)
+            _write_synthetic_trc(root / day / name.format(shot), samples, dt=1e-6, trig_time=when)
+
+
+def _run_main(monkeypatch, module, *argv: str) -> None:
+    monkeypatch.setattr(sys, "argv", [module.__name__, *argv])
+    module.main()
+
+
+def test_partial_runs_keep_the_full_run_csvs(data_drive, tmp_path, monkeypatch):
+    _add_paired_shots(data_drive, "20241101", 2)
+    _add_paired_shots(data_drive, "20241102", 2)
+    out = tmp_path / "out" / "2024-eRing"
+
+    _run_main(monkeypatch, ixb)
+    _run_main(monkeypatch, cxb)
+    full = {p.name: p.read_bytes() for p in out.iterdir()}
+    assert set(full) == {"paired_shots_inventory.csv", "xray_bdot_quality_check.csv"}
+
+    _run_main(monkeypatch, ixb, "--dates", "20241102")
+    _run_main(monkeypatch, cxb, "--dates", "20241102", "20241101", "--skip-bdot")
+    _run_main(monkeypatch, cxb, "--exclude-fn-mismatch")
+    assert {p.name for p in out.iterdir()} - set(full) == {
+        "paired_shots_inventory_20241102.csv",
+        "xray_bdot_quality_check_20241101_20241102_skip-bdot.csv",
+        "xray_bdot_quality_check_no-fn-mismatch.csv",
+    }
+    assert {name: (out / name).read_bytes() for name in full} == full
+
+
+def test_bad_traces_do_not_stop_the_audit(data_drive, tmp_path, monkeypatch, capsys):
+    day = "20241102"
+    _add_paired_shots(data_drive, day, 5)
+    bdot, xray = data_drive["BDOT_ROOT"] / day, data_drive["XRAY_ROOT"] / day
+    for path in (bdot / BDOT_NAME.format(1), xray / XRAY_NAME.format(2)):  # truncated samples
+        path.write_bytes(path.read_bytes()[:20_000])
+    (bdot / BDOT_NAME.format(3)).write_bytes(b"not a scope file")  # unreadable header
+
+    monkeypatch.chdir(tmp_path)
+    _run_main(monkeypatch, cxb, "--out", "results.csv")  # a bare filename must work too
+    printed = capsys.readouterr().out
+    assert "skipped shot with unreadable header" in printed
+    assert "2/4 shots had unreadable traces" in printed
+
+    qc = pd.read_csv("results.csv").set_index("bdot_shot")
+    assert qc.index.tolist() == [0, 1, 2, 4]
+    assert qc.loc[1, "bdot_status"] == "READ_ERROR" and "Truncated" in qc.loc[1, "read_error"]
+    assert qc.loc[1, "xray_status"] != "READ_ERROR" and pd.notna(qc.loc[1, "xray_vbase_V"])
+    assert qc.loc[2, "xray_status"] == "READ_ERROR" and qc.loc[2, "bdot_status"] != "READ_ERROR"
+    assert qc.loc[[0, 4], "read_error"].isna().all()
+
+
+@pytest.mark.parametrize("root", ["XRAY_ROOT", "BDOT_ROOT", "GOOD_DATA_ROOT"])
+@pytest.mark.parametrize("module", [ixb, cxb])
+def test_missing_drive_keeps_old_csv(data_drive, tmp_path, monkeypatch, module, root):
+    old = tmp_path / "old.csv"
+    old.write_text("old results")
+    monkeypatch.setattr(ixb, root, str(tmp_path / "not_mounted"))
+    with pytest.raises(FileNotFoundError, match="not_mounted"):
+        _run_main(monkeypatch, module, "--out", str(old))
+    assert old.read_text() == "old results"
+
+
+@pytest.mark.parametrize("module", [ixb, cxb])
+def test_empty_result_keeps_old_csv(data_drive, tmp_path, monkeypatch, module):
+    old = tmp_path / "old.csv"
+    old.write_text("old results")
+    with pytest.raises(ValueError, match="No rows"):
+        _run_main(monkeypatch, module, "--out", str(old))
+    assert old.read_text() == "old results"
+
+
+def test_has_magnetron_uses_header_date_in_undated_folders(data_drive):
+    _add_paired_shots(data_drive, "20241101", 1)
+    _add_paired_shots(data_drive, "20241102", 1)
+    _write_synthetic_trc(
+        data_drive["GOOD_DATA_ROOT"] / "run_without_date" / "C1--e-ring-wt--00000.trc",
+        np.zeros(100, dtype=np.int16),
+        trig_time=(2024, 11, 2, 15, 0, 1.0),
+    )
+    rows = ixb.build_inventory()["rows"]
+    assert {r["date"]: r["has_magnetron"] for r in rows} == {"20241101": False, "20241102": True}
 
 
 if __name__ == "__main__":

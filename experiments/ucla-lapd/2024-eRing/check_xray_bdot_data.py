@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import collections
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -22,8 +23,11 @@ from inventory_xray_bdot import (
     CSV_FIELDS,
     ShotRecord,
     build_inventory,
+    check_data_roots,
+    dates_tag,
     dipole_channel,
     round_or_blank,
+    tagged_csv_name,
     write_csv,
 )
 
@@ -293,6 +297,8 @@ def analyze_bdot_shot(b_rec: ShotRecord) -> dict[str, Any]:
     }
 
 
+READ_ERROR = "READ_ERROR"
+
 QUALITY_FIELDS = [f for f in CSV_FIELDS if f not in ("xray_chs_all", "notion_notes")] + [
     "xray_status", "xray_in_bdot_win", "xray_vbase_V", "xray_noise_std_V",
     "xray_clip_cnt", "xray_clip_pulses", "xray_peak_V", "xray_peak_snr", "xray_p50_V", "xray_p95_V",
@@ -303,8 +309,19 @@ QUALITY_FIELDS = [f for f in CSV_FIELDS if f not in ("xray_chs_all", "notion_not
     "bdot_status", "bdot_dead_chs", "bdot_clip_cnt",
     "bdot_max_rms_V", "bdot_max_lf_rms_V", "bdot_max_whistler_rms_V", "bdot_max_uwave_rms_V",
     "bdot_ch_rms_detail",
+    "read_error",
     "notion_notes",
 ]
+
+
+def _audit_or_error(status_key: str, analyze: Callable[..., dict[str, Any]], *args: Any) -> tuple[dict[str, Any], str]:
+    """``(metrics, error)``; a failed shot has only ``status_key`` set, to READ_ERROR."""
+    # Broad catch: one bad trace must not lose an hour-long run. The message goes to read_error.
+    try:
+        return analyze(*args), ""
+    except Exception as exc:
+        check_data_roots()  # a drive lost mid-run must stop the audit, not fill the CSV with errors
+        return {status_key: READ_ERROR}, f"{status_key.removesuffix('_status')}:{exc}"
 
 
 def run_quality_check(
@@ -323,14 +340,27 @@ def run_quality_check(
     t_start = time.perf_counter()
     checked_rows: list[dict[str, Any]] = []
     for idx, row in enumerate(targets, 1):
-        x_metrics = analyze_xray_shot(row["_xray_rec"], row["xray_ch"], row["_bdot_rec"])
-        b_metrics = {"bdot_status": "SKIPPED"} if skip_bdot else analyze_bdot_shot(row["_bdot_rec"])
-        checked_rows.append({**row, **x_metrics, **b_metrics})
+        x_metrics, x_error = _audit_or_error(
+            "xray_status", analyze_xray_shot, row["_xray_rec"], row["xray_ch"], row["_bdot_rec"]
+        )
+        if skip_bdot:
+            b_metrics, b_error = {"bdot_status": "SKIPPED"}, ""
+        else:
+            b_metrics, b_error = _audit_or_error("bdot_status", analyze_bdot_shot, row["_bdot_rec"])
+        read_error = "; ".join(e for e in (x_error, b_error) if e)
+        checked_rows.append({**row, **x_metrics, **b_metrics, "read_error": read_error})
 
         if idx % 50 == 0 or idx == len(targets):
             elapsed = time.perf_counter() - t_start
             print(f"  [{idx:3d}/{len(targets)}] elapsed={elapsed:.1f}s")
 
+    failed = [r for r in checked_rows if r["read_error"]]
+    if failed:
+        print(f"WARNING: {len(failed)}/{len(checked_rows)} shots had unreadable traces (see read_error):")
+        for r in failed:
+            print(f"  [{r['date']}] X-ray #{r['xray_shot']} / Bdot #{r['bdot_shot']}: {r['read_error']}")
+    if checked_rows and all(r["xray_status"] == READ_ERROR for r in checked_rows):
+        raise RuntimeError(f"All {len(checked_rows)} X-ray traces failed; first error: {failed[0]['read_error']}")
     return checked_rows
 
 
@@ -353,16 +383,18 @@ def print_quality_summary(rows: list[dict[str, Any]]) -> None:
         first = items[0]
         x_cnt = collections.Counter(i["xray_status"] for i in items)
         b_cnt = collections.Counter(i["bdot_status"] for i in items)
-        in_win = sum(i["xray_in_bdot_win"] for i in items)
+        x_ok = [i for i in items if i["xray_status"] != READ_ERROR]
+        in_win = sum(i["xray_in_bdot_win"] for i in x_ok)
         med_peak, med_pulses, med_duty = (
-            np.median([i[k] for i in items]) for k in ("xray_peak_V", "xray_n_pulses", "xray_duty_10sig")
+            np.median([i[k] for i in x_ok]) if x_ok else float("nan")
+            for k in ("xray_peak_V", "xray_n_pulses", "xray_duty_10sig")
         )
         x_win = f"[{first['xray_t0_ms']}, {first['xray_t1_ms']}]"
         b_win = f"[{first['bdot_t0_ms']}, {first['bdot_t1_ms']}]"
 
         print(f"\n[{d}] {grp} ({pstat}, n={len(items)})")
         print(f"  B={first['b_field']} | uw={first['uwave']} | X_win={x_win}ms B_win={b_win}ms ov={first['overlap_ms']}ms | ch={first['xray_ch']} / {first['bdot_chs']}")
-        print(f"  X-ray: {dict(x_cnt)} | in_Bdot_win={in_win}/{len(items)} | med_peak={med_peak:.3f}V med_pulses={med_pulses:.0f} med_duty={med_duty:.4f}")
+        print(f"  X-ray: {dict(x_cnt)} | in_Bdot_win={in_win}/{len(x_ok)} | med_peak={med_peak:.3f}V med_pulses={med_pulses:.0f} med_duty={med_duty:.4f}")
         print(
             f"  Bdot : {dict(b_cnt)} | med_rms={_median_volts(items, 'bdot_max_rms_V')} "
             f"{_band_label('whistler', WHISTLER_BAND_HZ)}={_median_volts(items, 'bdot_max_whistler_rms_V')} "
@@ -383,19 +415,25 @@ def main() -> None:
     )
     parser.add_argument(
         "--out",
-        default=str(output_path("2024-eRing", "xray_bdot_quality_check.csv")),
-        help="Output CSV path",
+        default=None,
+        help="Output CSV path (default: xray_bdot_quality_check.csv, with any filters added to the name)",
     )
     args = parser.parse_args()
+    out_csv = args.out or str(output_path("2024-eRing", tagged_csv_name(
+        "xray_bdot_quality_check",
+        dates_tag(args.dates),
+        "skip-bdot" if args.skip_bdot else "",
+        "no-fn-mismatch" if args.exclude_fn_mismatch else "",
+    )))
 
     rows = run_quality_check(
         dates_filter=set(args.dates) if args.dates else None,
         skip_bdot=args.skip_bdot,
         include_fn_mismatch=not args.exclude_fn_mismatch,
     )
-    write_csv(rows, QUALITY_FIELDS, args.out)
+    write_csv(rows, QUALITY_FIELDS, out_csv)
     print_quality_summary(rows)
-    print(f"\nSaved quality check CSV to: {args.out}")
+    print(f"\nSaved quality check CSV to: {out_csv}")
 
 
 if __name__ == "__main__":

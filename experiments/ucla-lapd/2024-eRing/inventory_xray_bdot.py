@@ -9,7 +9,7 @@ import csv
 import datetime
 import os
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -197,6 +197,13 @@ class ShotRecord:
         return self.t1 * 1e3
 
 
+def check_data_roots() -> None:
+    """Raise if a required data folder is missing, which usually means the E: drive is not mounted."""
+    missing = [root for root in (XRAY_ROOT, BDOT_ROOT, GOOD_DATA_ROOT) if not os.path.isdir(root)]
+    if missing:
+        raise FileNotFoundError(f"Data folders not found (is the drive mounted?): {', '.join(missing)}")
+
+
 def round_or_blank(value: float | None, ndigits: int) -> float | str:
     """Rounded value, or an empty CSV cell for None/NaN."""
     return "" if value is None or np.isnan(value) else round(value, ndigits)
@@ -249,6 +256,36 @@ def _iter_matches(root: str, name_re: re.Pattern) -> Iterator[tuple[str, str, re
             yield directory, path, m
 
 
+def _read_shot_record(directory: str, prefix: str, num: str, ch_map: dict[str, str], is_xray: bool) -> ShotRecord:
+    """Read the header(s) of one shot; raises if the channel that carries the metadata is unreadable."""
+    if is_xray:
+        dm = DATE_DIR_RE.search(directory)
+        rep_ch = _select_xray_channel(dm.group(1) if dm else "", num, ch_map)
+    else:
+        rep_ch = "C3" if "C3" in ch_map else ("C2" if "C2" in ch_map else min(ch_map))
+    hdr = read_trc_header(ch_map[rep_ch])
+    ts, tstr = _header_timestamp(hdr)
+    date = _infer_date(directory, ts, tstr)
+    if is_xray:
+        actual_ch = _select_xray_channel(date, num, ch_map)
+        if actual_ch != rep_ch:
+            hdr = read_trc_header(ch_map[actual_ch])
+            ts, tstr = _header_timestamp(hdr)
+    return ShotRecord(
+        date=date,
+        directory=directory,
+        prefix=prefix,
+        shot_num=num,
+        channels=ch_map,
+        trigger_ts=ts,
+        trigger_str=tstr,
+        dt=hdr.dt,
+        t0=hdr.t0,
+        n_samples=hdr.num_samples,
+        vdiv=hdr.vertical_gain,
+    )
+
+
 def _collect_trc_shots(
     root: str,
     prefix_filter: Callable[[str], bool] = lambda p: True,
@@ -262,55 +299,49 @@ def _collect_trc_shots(
 
     records: list[ShotRecord] = []
     for (dp, pref, num), ch_map in sorted(grouped.items()):
-        if is_xray:
-            dm = DATE_DIR_RE.search(dp)
-            hint_date = dm.group(1) if dm else ""
-            rep_ch = _select_xray_channel(hint_date, num, ch_map)
-            hdr = read_trc_header(ch_map[rep_ch])
-            ts, tstr = _header_timestamp(hdr)
-            date = _infer_date(dp, ts, tstr)
-            actual_ch = _select_xray_channel(date, num, ch_map)
-            if actual_ch != rep_ch:
-                hdr = read_trc_header(ch_map[actual_ch])
-                ts, tstr = _header_timestamp(hdr)
-        else:
-            rep_ch = "C3" if "C3" in ch_map else ("C2" if "C2" in ch_map else min(ch_map))
-            hdr = read_trc_header(ch_map[rep_ch])
-            ts, tstr = _header_timestamp(hdr)
-            date = _infer_date(dp, ts, tstr)
-        records.append(
-            ShotRecord(
-                date=date,
-                directory=dp,
-                prefix=pref,
-                shot_num=num,
-                channels=ch_map,
-                trigger_ts=ts,
-                trigger_str=tstr,
-                dt=hdr.dt,
-                t0=hdr.t0,
-                n_samples=hdr.num_samples,
-                vdiv=hdr.vertical_gain,
-            )
-        )
+        # Broad catch: a corrupt header can fail anywhere in decoding, and must not stop the scan.
+        try:
+            records.append(_read_shot_record(dp, pref, num, ch_map, is_xray))
+        except Exception as exc:
+            check_data_roots()
+            print(f"WARNING: skipped shot with unreadable header: {os.path.join(dp, pref)} #{num}: {exc}")
     return records
+
+
+def _header_date(path: str) -> str:
+    """YYYYMMDD from a trace header, or "unknown" if the header or its clock is unusable."""
+    try:
+        ts, tstr = _header_timestamp(read_trc_header(path))
+    except Exception as exc:
+        print(f"WARNING: no date from unreadable header: {path}: {exc}")
+        return "unknown"
+    return _infer_date("", ts, tstr)
 
 
 def _collect_companion_shots() -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
     """``(magnetron, fastcam)`` lookup sets.
 
-    Both hold ``(directory, shot)``; magnetron adds ``(date, stem, shot)`` with date
-    "good_data" for undated folders, fastcam adds ``(date, shot)``.
+    Both hold ``(directory, shot)``; magnetron adds ``(date, stem, shot)`` with the date
+    from the trace header for undated folders, fastcam adds ``(date, shot)``.
     """
     mag: set[tuple[str, ...]] = set()
+    header_dates: dict[tuple[str, str, str], str] = {}  # one header read per undated shot, not per channel
     for root in (MAGNETRON_ROOT, GOOD_DATA_ROOT):
-        for dp, _, m in _iter_matches(root, TRC_NAME_RE):
+        for dp, path, m in _iter_matches(root, TRC_NAME_RE):
             _, pref, num = m.groups()
             if "xray" in pref.lower() or "bdot" in pref.lower():
                 continue
-            dm = DATE_DIR_RE.search(dp)
-            mag.add((dm.group(1) if dm else "good_data", normalize_stem(pref), num))
             mag.add((dp, num))
+            dm = DATE_DIR_RE.search(dp)
+            if dm:
+                date = dm.group(1)
+            else:
+                shot = (dp, pref, num)
+                if shot not in header_dates:
+                    header_dates[shot] = _header_date(path)
+                date = header_dates[shot]
+            if date != "unknown":  # two unknown dates are not the same day
+                mag.add((date, normalize_stem(pref), num))
 
     cam: set[tuple[str, ...]] = set()
     for root in (FASTCAM_ROOT, GOOD_DATA_ROOT):
@@ -446,6 +477,7 @@ def build_inventory(dates_filter: set[str] | None = None) -> dict[str, Any]:
     Each row holds the CSV columns plus ``condition`` and the ``_xray_rec`` / ``_bdot_rec``
     ShotRecords; columns of a missing partner are absent.
     """
+    check_data_roots()
     all_xrays = (
         _collect_trc_shots(XRAY_ROOT, is_xray=True)
         + _collect_trc_shots(GOOD_DATA_ROOT, lambda p: "xray" in p, is_xray=True)
@@ -496,7 +528,7 @@ def build_inventory(dates_filter: set[str] | None = None) -> dict[str, Any]:
             }
             if x is not None:
                 stem = normalize_stem(x.prefix)
-                mag_keys = {(d, stem, x.shot_num), ("good_data", stem, x.shot_num), (x.directory, x.shot_num)}
+                mag_keys = {(d, stem, x.shot_num), (x.directory, x.shot_num)}
                 cam_keys = {(d, x.shot_num), (x.directory, x.shot_num)}
                 row.update({
                     "xray_dir": x.directory,
@@ -548,9 +580,23 @@ CSV_FIELDS = [
 ]
 
 
+def tagged_csv_name(stem: str, *tags: str) -> str:
+    """``<stem>_<tag>....csv`` without the empty tags, so that a partial run keeps the full run's file."""
+    return "_".join([stem, *(t for t in tags if t)]) + ".csv"
+
+
+def dates_tag(dates: Iterable[str] | None) -> str:
+    return "_".join(sorted(set(dates or ())))
+
+
 def write_csv(rows: list[dict[str, Any]], fields: list[str], out_csv: str) -> None:
-    """Keys missing from a row become blank cells; keys not in ``fields`` are dropped."""
-    os.makedirs(os.path.dirname(out_csv), exist_ok=True)
+    """Keys missing from a row become blank cells; keys not in ``fields`` are dropped.
+
+    Raises ValueError instead of replacing ``out_csv`` with an empty table.
+    """
+    if not rows:
+        raise ValueError(f"No rows to write; {out_csv} was not changed")
+    os.makedirs(os.path.dirname(os.path.abspath(out_csv)), exist_ok=True)
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -592,15 +638,18 @@ def main() -> None:
     parser.add_argument("--dates", nargs="*", default=None, help="Optional YYYYMMDD dates to filter")
     parser.add_argument(
         "--out",
-        default=str(output_path("2024-eRing", "paired_shots_inventory.csv")),
-        help="Output CSV path",
+        default=None,
+        help="Output CSV path (default: paired_shots_inventory.csv, with any --dates added to the name)",
     )
     args = parser.parse_args()
+    out_csv = args.out or str(
+        output_path("2024-eRing", tagged_csv_name("paired_shots_inventory", dates_tag(args.dates)))
+    )
 
     inv = build_inventory(dates_filter=set(args.dates) if args.dates else None)
-    write_csv(inv["rows"], CSV_FIELDS, args.out)
+    write_csv(inv["rows"], CSV_FIELDS, out_csv)
     print_inventory_summary(inv)
-    print(f"\nSaved inventory CSV to: {args.out}")
+    print(f"\nSaved inventory CSV to: {out_csv}")
 
 
 if __name__ == "__main__":

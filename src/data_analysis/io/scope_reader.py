@@ -280,6 +280,7 @@ def read_trc_sampled_chunks(file_path, n_chunks=16, chunk_samples=32768, dtype=n
 
 	Traces shorter than ``n_chunks * chunk_samples`` (or ``n_chunks <= 1``) are read in
 	full, so the last chunk may be short. ``n_clipped`` covers only the samples read.
+	Raises ValueError if the file is truncated.
 	"""
 	chunks_volts = []
 	n_clipped = 0
@@ -298,7 +299,10 @@ def read_trc_sampled_chunks(file_path, n_chunks=16, chunk_samples=32768, dtype=n
 
 		for start in starts:
 			file.seek(TRC_DATA_OFFSET + start * raw_dtype.itemsize)
-			buf = file.read(min(chunk_len, n_total - start) * raw_dtype.itemsize)
+			n_bytes = min(chunk_len, n_total - start) * raw_dtype.itemsize
+			buf = file.read(n_bytes)
+			if len(buf) < n_bytes:
+				raise ValueError(f"Truncated .trc file, {n_total} samples expected from its header: {file_path}")
 			raw = np.frombuffer(buf, dtype=raw_dtype)
 			n_clipped += int(np.count_nonzero(trc_clip_mask(raw, header)))
 			chunks_volts.append(scale_trc_raw(raw, header, dtype=dtype))
