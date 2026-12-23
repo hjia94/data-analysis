@@ -948,7 +948,8 @@ def detect_onset_time(t_env, env, threshold, t_min=None, sustain=2):
 
 
 def fit_exponential_growth(t_env, env, t_onset=None, low_frac=0.15,
-                           high_frac=0.65, noise_floor=None, min_points=4):
+                           high_frac=0.65, noise_floor=None, min_points=4,
+                           ref_level=None):
     """Fit exponential growth rate ``gamma`` on the rising edge of an envelope.
 
     Isolates the contiguous ramp ending at the first crossing of
@@ -966,6 +967,9 @@ def fit_exponential_growth(t_env, env, t_onset=None, low_frac=0.15,
         noise_floor: Optional baseline RMS level; the ramp start stays above
             ``2 * noise_floor`` when given.
         min_points: Minimum number of finite positive samples required for fit.
+        ref_level: Level the two fractions refer to instead of the post-onset
+            peak. Pass the saturated level when the envelope overshoots or
+            spikes: a single spike otherwise moves both thresholds.
 
     Returns:
         :class:`GrowthFit` (all-NaN / ``n_points=0`` if no valid ramp exists).
@@ -990,9 +994,12 @@ def fit_exponential_growth(t_env, env, t_onset=None, low_frac=0.15,
     post = env[i_search:]
     if not np.any(np.isfinite(post)):
         return empty
-    i_peak_rel = int(np.nanargmax(post))
-    i_peak = i_search + i_peak_rel
-    env_peak = float(env[i_peak])
+    if ref_level is None:
+        i_peak = i_search + int(np.nanargmax(post))
+        env_peak = float(env[i_peak])
+    else:
+        i_peak = env.size - 1
+        env_peak = float(ref_level)
     if not np.isfinite(env_peak) or env_peak <= 0.0:
         return empty
 
@@ -1052,6 +1059,88 @@ def fit_exponential_growth(t_env, env, t_onset=None, low_frac=0.15,
     r2 = float(1.0 - ssr / sst) if sst > 0.0 else np.nan
     gamma_err = float(np.sqrt(ssr / ((n - 2) * sxx)))
     return GrowthFit(gamma, gamma_err, r2, float(t_seg[0]), float(t_seg[-1]), n)
+
+
+_RISE_FRACS = (0.1, 0.5)   # rise_periods is timed between these fractions of saturation
+# A rise shorter than this many periods of f0: the mode-band filter in mode_band_envelope
+# cannot follow it and fit_mode_growth reads high (tests/test_onset.py). Calibrated for
+# that filter's default `band` only.
+MODE_GROWTH_MIN_RISE_PERIODS = 1.15
+
+
+class ModeGrowth(NamedTuple):
+    """Per-shot :func:`fit_mode_growth` results, each ``(nshot,)``; NaN where no fit."""
+    gamma: np.ndarray         # log-slope up to `cut` of saturation [1 / unit of t]
+    gamma_late: np.ndarray    # up to `cut_late`; lower when growth slows before saturating
+    rise_periods: np.ndarray  # _RISE_FRACS[0] -> [1] of saturation, in periods of f0
+    sat_amp: np.ndarray       # saturated envelope level
+    ok: np.ndarray            # bool: fitted, and sat_amp > snr_min * pre-onset floor
+
+
+def mode_growth_resolution_limit(f0):
+    """Largest ``gamma`` :func:`fit_mode_growth` resolves at mode frequency ``f0`` [same unit]."""
+    return np.log(_RISE_FRACS[1] / _RISE_FRACS[0]) * f0 / MODE_GROWTH_MIN_RISE_PERIODS
+
+
+def mode_band_envelope(stack, dt, f0, band=(0.5, 1.6), baseline_hz=800.0):
+    """Relative amplitude of the ``f0`` mode per shot, ``(nshot, nt)`` in and out.
+
+    The zero-phase filters ring for ~1/(band width) at both ends: read a record
+    longer than the span analysed.
+    """
+    if baseline_hz >= band[0] * f0:
+        # The baseline low-pass would pass the mode, so amp / base would no longer be relative amplitude.
+        raise ValueError(f"baseline_hz={baseline_hz} must lie below the mode band ({band[0] * f0:.0f} Hz)")
+    arr = np.atleast_2d(np.asarray(stack, dtype=float))
+    fs = 1.0 / dt
+    # Running median over one period: a step or any monotonic transient passes through
+    # unchanged and a sinusoid of that period averages to ~0, so the difference keeps the
+    # mode and drops a turn-on step, per shot. Subtracting the shot average instead leaks
+    # the other shots' mode (~1/sqrt(nshot) of saturation) into each pre-onset floor.
+    one_period = int(round(fs / f0)) | 1
+    osc = arr - ndimage.median_filter(arr, size=(1, one_period), mode="nearest")
+    sos = butter_bandpass(band[0] * f0, band[1] * f0, fs, order=3)
+    amp = np.abs(signal.hilbert(signal.sosfiltfilt(sos, osc, axis=1), axis=1))
+    lp = signal.butter(3, baseline_hz, btype="low", output="sos", fs=fs)
+    base = np.abs(signal.sosfiltfilt(lp, arr, axis=1))
+    return amp / np.maximum(base, np.finfo(float).tiny)
+
+
+def fit_mode_growth(t, env, f0, t_sat, cut=0.30, cut_late=0.65, floor_frac=0.05,
+                    snr_min=4.0, min_pre=10):
+    """Per-shot exponential growth of a :func:`mode_band_envelope` -> :class:`ModeGrowth`.
+
+    ``t`` (1-D) and ``env`` ``(nshot, nt)`` must already be clipped to the span
+    analysed; the saturated level is the median of ``env`` at ``t >= t_sat`` and
+    every threshold is a fraction of it. On synthetic signals ``gamma`` is within
+    ~15 % up to :func:`mode_growth_resolution_limit` when ``sat_amp`` is >~ 25x the
+    pre-onset floor, and ~20 % low at 15x. Faster growth
+    (``rise_periods < MODE_GROWTH_MIN_RISE_PERIODS``) reads high by an unbounded
+    factor: it shows only that ``gamma`` exceeds that limit.
+    """
+    t = np.asarray(t, dtype=float)
+    env = np.atleast_2d(np.asarray(env, dtype=float))
+    nshot = env.shape[0]
+    gamma, gamma_late, rise, sat, floor = (np.full(nshot, np.nan) for _ in range(5))
+    late = t >= t_sat
+    rise_lo, rise_hi = _RISE_FRACS
+    for k in range(nshot):
+        e = env[k]
+        a = sat[k] = float(np.median(e[late]))
+        i_up = int(np.argmax(e >= rise_hi * a))
+        if not a > 0.0 or i_up < min_pre:    # never reaches rise_hi of saturation, or does so at once
+            continue
+        floor[k] = float(np.percentile(e[:i_up], 20))
+        lo = max(2.0 * floor[k], floor_frac * a)
+        for out, c in ((gamma, cut), (gamma_late, cut_late)):
+            if c * a > 1.5 * lo:
+                out[k] = fit_exponential_growth(
+                    t, e, low_frac=lo / a, high_frac=c, ref_level=a).gamma
+        below = np.flatnonzero(e[:i_up] < rise_lo * a)
+        if below.size:
+            rise[k] = (t[i_up] - t[below[-1]]) * f0
+    ok = np.isfinite(gamma) & (sat > snr_min * floor)
+    return ModeGrowth(gamma, gamma_late, rise, sat, ok)
 
 
 def dominant_frequency(stack, dt, fband=(1000.0, 15000.0), pad_factor=4,

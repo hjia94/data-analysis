@@ -25,6 +25,11 @@ from data_analysis.signal.core import (
     sliding_detrended_rms,
     detect_onset_time,
     fit_exponential_growth,
+    MODE_GROWTH_MIN_RISE_PERIODS,
+    ModeGrowth,
+    mode_growth_resolution_limit,
+    mode_band_envelope,
+    fit_mode_growth,
     dominant_frequency,
 )
 from data_analysis.signal.bispectral import (
@@ -74,6 +79,11 @@ __all__ = [
     "sliding_detrended_rms",
     "detect_onset_time",
     "fit_exponential_growth",
+    "MODE_GROWTH_MIN_RISE_PERIODS",
+    "ModeGrowth",
+    "mode_growth_resolution_limit",
+    "mode_band_envelope",
+    "fit_mode_growth",
     "dominant_frequency",
     "BicoherenceResult",
     "PhaseConsistencyResult",
