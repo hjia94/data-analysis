@@ -1,5 +1,7 @@
 """Unit tests for data_analysis.signal onset, exponential growth, and frequency helpers."""
 
+import os
+import sys
 import unittest
 
 import numpy as np
@@ -14,6 +16,13 @@ from data_analysis.signal import (
     mode_growth_resolution_limit,
     sliding_detrended_rms,
 )
+
+_JUN2026_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
+)
+if _JUN2026_DIR not in sys.path:
+    sys.path.insert(0, _JUN2026_DIR)
+import Jun2026_onset as jon
 
 F0_HZ = 4000.0
 DT_S = 1e-5
@@ -129,6 +138,74 @@ class TestSignalOnsetHelpers(unittest.TestCase):
         self.assertAlmostEqual(res.f_peak_hz, f_true, delta=35.0)
         self.assertGreater(res.peak_snr, 100.0)
         self.assertLess(res.f_fwhm_hz, 700.0)
+
+
+class TestJun2026GrowthPooling(unittest.TestCase):
+    @staticmethod
+    def _run(moving=False, ok_frac=1.0, gamma_s=4000.0, gamma_late_s=3500.0,
+             rise_periods=1.8, sat_amp=0.10, peak_amp=np.nan, r_peak_cm=np.nan,
+             f0_hz=4000.0):
+        return jon.RunGrowth(
+            moving=moving, n_shots=30, ok_frac=ok_frac, gamma_s=gamma_s,
+            gamma_late_s=gamma_late_s, rise_periods=rise_periods,
+            sat_amp=sat_amp, peak_amp=peak_amp, r_peak_cm=r_peak_cm, f0_hz=f0_hz,
+        )
+
+    def test_pool_growth_states(self):
+        none_res = jon.pool_growth([self._run(ok_frac=0.05), self._run(ok_frac=0.10)])
+        self.assertEqual(none_res.state, "none")
+        self.assertTrue(np.isnan(none_res.gamma_s))
+        self.assertTrue(np.isnan(none_res.lower_bound_s))
+
+        bound_res = jon.pool_growth([
+            self._run(rise_periods=0.9, gamma_s=9000.0, f0_hz=4000.0),
+            self._run(rise_periods=1.0, gamma_s=8000.0, f0_hz=4000.0),
+        ])
+        self.assertEqual(bound_res.state, "bound")
+        self.assertTrue(np.isnan(bound_res.gamma_s))
+        self.assertAlmostEqual(
+            bound_res.lower_bound_s, float(mode_growth_resolution_limit(4000.0)), delta=1e-9
+        )
+
+        res = jon.pool_growth([
+            self._run(gamma_s=3000.0, gamma_late_s=2800.0, rise_periods=2.0),
+            self._run(gamma_s=5000.0, gamma_late_s=4200.0, rise_periods=1.5),
+        ])
+        self.assertEqual(res.state, "resolved")
+        self.assertTrue(np.isnan(res.lower_bound_s))
+        self.assertAlmostEqual(res.gamma_s, 4000.0)
+        self.assertLessEqual(res.lo_s, res.gamma_s)
+        self.assertLessEqual(res.gamma_s, res.hi_s)
+
+    def test_shaft_clear_keeps_only_tips_whose_shaft_misses_the_core(self):
+        # The shaft enters from +x: a tip at x < 0 has it across the core, and a tip
+        # inside P33_CLEAR_R_CM is in the core itself. Grid points carry float32 error.
+        x = np.array([-20.0, -4.0, -1.0, 0.0, 0.0, 2.0, 3.9987, 4.0, 3.0, 7.0])
+        y = np.array([0.0, 0.0, 4.0, 0.0, -4.0, 0.0, 0.0, 0.0, 3.0, 0.0])
+        np.testing.assert_array_equal(
+            jon.shaft_clear(x, y),
+            [False, False, False, False, True, False, True, True, True, True],
+        )
+
+    def test_drop_weak_parked_filters_parked_runs_off_the_mode(self):
+        scan_det = self._run(moving=True, sat_amp=0.18, peak_amp=0.20, r_peak_cm=4.0)
+        parked_on = self._run(moving=False, sat_amp=0.12)   # >= 0.5 * 0.20
+        parked_off = self._run(moving=False, sat_amp=0.05)  # < 0.5 * 0.20
+        kept = jon.drop_weak_parked([scan_det, parked_on, parked_off])
+        self.assertEqual(kept, [scan_det, parked_on])
+
+        # Without a detected scan, parked runs are preserved.
+        scan_none = self._run(moving=True, ok_frac=0.0, sat_amp=0.003, peak_amp=0.003, r_peak_cm=4.0)
+        kept_no_scan = jon.drop_weak_parked([scan_none, parked_off])
+        self.assertEqual(kept_no_scan, [scan_none, parked_off])
+
+    def test_onset_threshold_band(self):
+        by_puff = {
+            23.0: jon.pool_growth([self._run(ok_frac=0.0), self._run(ok_frac=0.0)]),
+            24.0: jon.pool_growth([self._run(ok_frac=0.8), self._run(ok_frac=0.0)]),
+            25.0: jon.pool_growth([self._run(ok_frac=0.9), self._run(ok_frac=0.9)]),
+        }
+        self.assertEqual(jon.onset_threshold_band(by_puff), (23.0, 25.0))
 
 
 if __name__ == "__main__":

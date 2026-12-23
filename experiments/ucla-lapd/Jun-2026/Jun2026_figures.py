@@ -52,16 +52,15 @@ from data_analysis.viz import (
 FIG_SUBDIR = "Jun2026"
 
 # Default run tables for Finding #2 scaling figures
+# Day-1 runs: P33 parked at one position for every puff (not recorded for these runs;
+# (0, -4) cm in run 07 the same day), so the rows differ in gas puff only. The swept P29
+# probe scanning meanwhile does not change the mode at P33.
 PUFF_SHOW_RUNS = (
-    ("06", 23, "#64748b"),  # slate gray (stable)
-    ("00", 24, "#2563eb"),  # blue (threshold)
-    ("02", 30, "#dc2626"),  # red (peak growth)
-    ("03", 35, "#d97706"),  # amber (earliest onset, highest f0)
-    ("05", 45, "#0d9488"),  # teal (quenched)
-)
-PUFF_ALL_RUNS = (
-    ("06", 23), ("00", 24), ("01", 25), ("02", 30),
-    ("03", 35), ("04", 40), ("05", 45),
+    ("06", 23, "#64748b"),  # no mode
+    ("00", 24, "#2563eb"),  # threshold
+    ("02", 30, "#dc2626"),
+    ("03", 35, "#d97706"),
+    ("05", 45, "#0d9488"),  # no mode at this radius; P29-R at ~5 cm sees one (Jun2026_onset.GROWTH_CHANS)
 )
 B0_SCAN_RUNS = (
     ("28", 600, "#2563eb"),   # blue
@@ -547,20 +546,73 @@ def animate_mode_propagation(
 #  Finding #2 figures (puff scaling, B0 scaling, strictly pre-onset shear gating)
 # =========================================================================== #
 
+GROWTH_ARROW_MS = 1.4   # drawn length of a lower-bound arrow [ms^-1]; carries no value
+
+
+def _draw_campaign_growth(ax, by_puff, *, prefix=""):
+    """Draw ``Jun2026_onset.campaign_growth_by_puff`` on a growth-rate [ms^-1] vs. puff axis -> legend handles.
+
+    Filled marker: every run at that puff detects the mode; hollow: only some do.
+    An arrow starts at the fit's resolution limit and is a lower bound, not a value.
+    ``prefix`` goes before each legend label (``"Experiment: "`` on a panel that also holds theory).
+    """
+    import Jun2026_onset as jon
+
+    red, grey = "#dc2626", "#64748b"
+    marker = {   # shared by each data point and its legend proxy
+        "full": dict(ls="", marker="o", ms=7.2, mfc=red, mec=red, mew=1.8),
+        "partial": dict(ls="", marker="o", ms=7.2, mfc="white", mec=red, mew=1.8),
+        "none": dict(ls="", marker="o", ms=7.5, mfc="white", mec=grey, mew=2.0),
+    }
+    band_kw = dict(color=grey, alpha=0.13, lw=0)
+    seen = set()
+    for puff, g in by_puff.items():
+        seen.add(g.state)
+        if g.partial:
+            seen.add("partial")
+        mk = marker["partial" if g.partial else "full"]
+        if g.state == "none":
+            ax.plot(puff, 0.0, zorder=4, **marker["none"])
+        elif g.state == "bound":
+            y0 = g.lower_bound_s * 1e-3
+            ax.annotate("", xy=(puff, y0 + GROWTH_ARROW_MS), xytext=(puff, y0),
+                        arrowprops=dict(arrowstyle="-|>", color=red, lw=1.8, shrinkA=0, shrinkB=0), zorder=3)
+            ax.plot(puff, y0, zorder=4, **mk)
+        else:
+            y, lo, hi = (v * 1e-3 for v in (g.gamma_s, g.lo_s, g.hi_s))
+            ax.errorbar(puff, y, yerr=[[y - lo], [hi - y]], ecolor="#94a3b8",
+                        elinewidth=1.6, capsize=4, zorder=4, **mk)
+
+    band = jon.onset_threshold_band(by_puff)
+    if band:
+        ax.axvspan(*band, zorder=0, **band_kw)
+        seen.add("band")
+
+    proxies = {
+        "resolved": plt.Line2D([], [], **marker["full"],
+                               label=rf"{prefix}P33 probe at $r \approx 4$ cm (range)"),
+        "bound": plt.Line2D([], [], ls="", marker=r"$\uparrow$", ms=10, color=red,
+                            label=f"{prefix}lower bound (rise within ~1 period)"),
+        "partial": plt.Line2D([], [], **marker["partial"],
+                              label=f"{prefix}mode in some runs only"),
+        "none": plt.Line2D([], [], **marker["none"], label=f"{prefix}mode not detected at this probe"),
+        "band": plt.Rectangle((0, 0), 1, 1, **band_kw,
+                              label=f"{prefix}onset threshold (varies run to run)"),
+    }
+    return [h for key, h in proxies.items() if key in seen]
+
+
 def plot_puff_scaling(
     *,
     data_dir=None,
     onset_npz=None,
     show_runs=PUFF_SHOW_RUNS,
-    all_puffs=PUFF_ALL_RUNS,
-    scope=None,
-    chan=None,
     t_lim_ms=(-0.5, 5.5),
     save_fig=True,
     show=False,
     dpi=180,
 ):
-    """3-panel gas-puff scaling figure: stacked P33 ``Isat``, PSD overlay, and growth-rate window."""
+    """3-panel gas-puff scaling figure: parked-P33 ``Isat`` and its spectrum (the shots its growth fit used), and campaign growth rate."""
     import Jun2026_onset as jon
 
     ddir = data_dir or jon.DATA_DIR
@@ -570,36 +622,24 @@ def plot_puff_scaling(
         traces = []
         spectra = []
         for rnum, puff, col in show_runs:
-            shot, _, _ = _pick_representative_shot(onf, rnum)
-            hdf5_path = _run_hdf5(ddir, rnum)
-            r_scope, r_chan = _resolve_onset_channel(onf, hdf5_path, rnum, scope=scope, chan=chan)
-            t_ms, v = _read_scope_shot(hdf5_path, r_scope, r_chan, shot, t_lim_ms=t_lim_ms)
-            m_bias = (t_ms >= 0.5) & (t_ms <= 4.5)
-            if np.any(m_bias) and float(np.mean(v[m_bias])) < 0.0:
-                v = -v
+            t_ms, v = _read_scope_shot(
+                _run_hdf5(ddir, rnum), jon.GROWTH_CHANS[rnum][0], str(onf[f"{rnum}__growth_rep_chan"]),
+                int(onf[f"{rnum}__growth_rep_shot"]), t_lim_ms=t_lim_ms)
+            # Relative, as panel (b) and the fit are: the DC level changes with the puff.
+            # Dividing by the mean also rights an inverted channel.
+            v = v / np.mean(v[(t_ms >= 0.5) & (t_ms <= 4.5)])
             traces.append({"t": t_ms, "y": v, "label": f"{puff} ms", "color": col})
             is_edge = puff in (23, 45)
             spectra.append({
-                "freq": np.asarray(onf[f"{rnum}__psd_freq_hz"], dtype=float) * 1e-3,
-                "power": np.asarray(onf[f"{rnum}__psd_mean"], dtype=float),
+                "freq": np.asarray(onf[f"{rnum}__growth_psd_freq_hz"], dtype=float) * 1e-3,
+                "power": np.asarray(onf[f"{rnum}__growth_psd_mean"], dtype=float),
                 "label": f"{puff} ms",
                 "color": col,
                 "ls": "--" if is_edge else "-",
                 "lw": 1.4 if is_edge else 2.0,
             })
 
-        puffs = np.array([p for _, p in all_puffs], dtype=float)
-        gam = np.zeros_like(puffs)
-        q25 = np.zeros_like(puffs)
-        q75 = np.zeros_like(puffs)
-        stable = np.zeros(len(all_puffs), dtype=bool)
-        for i, (rnum, _) in enumerate(all_puffs):
-            if float(onf[f"{rnum}__unstable_frac"]) == 0.0:
-                stable[i] = True
-            else:
-                gam[i] = float(onf[f"{rnum}__gamma_med_s"]) * 1e-3
-                q25[i] = float(onf[f"{rnum}__gamma_q25_s"]) * 1e-3
-                q75[i] = float(onf[f"{rnum}__gamma_q75_s"]) * 1e-3
+    growth = jon.campaign_growth_by_puff(onset_path)
 
     fig = plt.figure(figsize=(13.2, 7.4))
     gs_outer = GridSpec(1, 2, figure=fig, width_ratios=[1.18, 1.0], wspace=0.26)
@@ -611,45 +651,32 @@ def plot_puff_scaling(
         left_axes.append(fig.add_subplot(gs_left[i, 0], sharex=left_axes[0] if left_axes else None))
     draw_stacked_traces(
         left_axes, traces,
-        xlim=t_lim_ms, ylim=(0.15, 1.38), yticks=[0.4, 0.8, 1.2],
+        xlim=t_lim_ms, ylim=(0.3, 1.7), yticks=[0.5, 1.0, 1.5],
         xlabel="Time relative to bias turn-on [ms]",
-        ylabel=r"$I_{\mathrm{sat}}$ [V]", ylabel_index=len(traces) // 2,
-        title=r"(a) Raw P33 $I_{\mathrm{sat}}$ Across Gas Puff (800 G)",
+        ylabel=r"$I_{\mathrm{sat}}\,/\,\langle I_{\mathrm{sat}}\rangle$", ylabel_index=len(traces) // 2,
+        title=r"(a) P33 $I_{\mathrm{sat}}$, Probe Parked at $r \approx 4$ cm (800 G)",
         grid_alpha=0.20,
     )
 
     ax_b = fig.add_subplot(gs_right[0, 0])
     draw_psd_overlay(
         ax_b, spectra,
-        xlim=(0.5, 12.0), ylim=(3e-10, 2e-5), logy=True,
+        xlim=(0.5, 12.0), ylim=(1e-10, 2e-4), logy=True,
         ylabel=r"Relative $I_{\mathrm{sat}}$ PSD [Hz$^{-1}$]",
         legend_kw={"loc": "upper right", "ncol": 2},
-        title="(b) Ensemble Fluctuation Spectrum",
+        title="(b) Fluctuation Spectrum, Same Runs as (a)",
     )
 
     ax_c = fig.add_subplot(gs_right[1, 0])
-    ax_c.plot(puffs, gam, "-", color="#1e293b", lw=1.6, zorder=2)
-    u = ~stable
-    if np.any(u):
-        yerr = np.vstack([np.maximum(gam[u] - q25[u], 0.0), np.maximum(q75[u] - gam[u], 0.0)])
-        ax_c.errorbar(
-            puffs[u], gam[u], yerr=yerr, fmt="o", color="#dc2626", ecolor="#94a3b8",
-            elinewidth=1.6, capsize=4, ms=7.2, zorder=3, label="Median (IQR)",
-        )
-    if np.any(stable):
-        ax_c.plot(
-            puffs[stable], gam[stable], "o", mfc="white", mec="#64748b", mew=2.0,
-            ms=7.5, zorder=4, label="Stable",
-        )
+    handles_c = _draw_campaign_growth(ax_c, growth)
     ax_c.set_xlim(21.5, 46.5)
-    ax_c.set_ylim(-0.4, 9.2)
+    ax_c.set_ylim(-0.4, 11.0)   # headroom: the legend sits above the data, upper left
     ax_c.set_xticks([23, 25, 30, 35, 40, 45])
     ax_c.set_xlabel("Gas puff duration [ms]")
     ax_c.set_ylabel(r"Growth rate $\gamma$ [ms$^{-1}$]")
     ax_c.grid(alpha=0.25)
-    handles_c, labels_c = ax_c.get_legend_handles_labels()
-    ax_c.legend(handles_c[::-1], labels_c[::-1], loc="upper right", frameon=True, framealpha=0.92)
-    ax_c.set_title("(c) Instability Growth Rate Window", fontweight="bold")
+    ax_c.legend(handles=handles_c, loc="upper left", frameon=True, framealpha=0.92, fontsize=8.5)
+    ax_c.set_title("(c) Instability Growth Rate vs. Gas Puff", fontweight="bold")
 
     fig.subplots_adjust(left=0.07, right=0.97, top=0.93, bottom=0.09)
     finalize_figure(fig, save_fig=_resolve_save(save_fig, "fig2_1_puff_scaling"), show=show, dpi=dpi, tight_layout=False)
@@ -736,11 +763,14 @@ def plot_shear_gating(
     show=False,
     dpi=180,
 ):
-    """2-panel strictly pre-onset shear-gating figure (``ref_sweep_idx`` only).
+    """2-panel pre-onset flow profile and 1-D radial CWM linear theory vs. campaign growth rate.
 
     Computes 1-D radial cylindrical CWM growth rates directly from each run's
-    strictly pre-onset ``ref_sweep_idx`` profiles (never ``near_swp``, which
-    straddles onset on 25 ms and 30 ms).
+    pre-onset ``ref_sweep_idx`` profiles (never ``near_swp``, which straddles
+    onset on 25 ms and 30 ms) and compares them against the pooled P33 campaign
+    growth rate. That rate is P33 at r ~ 4 cm: a "mode not detected" point is
+    not a measured zero growth rate, so it neither confirms nor contradicts a
+    theory curve that falls toward zero at high puff.
     """
     import Jun2026_mach_line as jml
     import Jun2026_onset as jon
@@ -753,8 +783,7 @@ def plot_shear_gating(
     onset_path = onset_npz or os.path.join(ddir, jon.OUT_NAME)
 
     with np.load(mach_path, allow_pickle=True) as mf, \
-         np.load(prof_path, allow_pickle=True) as pf, \
-         np.load(onset_path, allow_pickle=True) as onf:
+         np.load(prof_path, allow_pickle=True) as pf:
 
         # (a) Strictly pre-onset radial rotation profile (default: Run 11, 30 ms)
         r_cm = np.asarray(mf[f"{profile_run}__r_cm"], dtype=float)
@@ -767,21 +796,15 @@ def plot_shear_gating(
             prof_puff = float(mf[f"{profile_run}__gas_puff_ms"])
         prof_lbl = f"{prof_puff:g} ms" if (prof_puff is not None and np.isfinite(prof_puff)) else f"Run {profile_run}"
 
-        # (b) Strictly pre-onset 1-D radial CWM theory vs. measured growth rate
+        # (b) Strictly pre-onset 1-D radial CWM theory, from each puff's swept-probe profiles.
+        # The experimental growth rate it is compared with is the campaign pool (undisturbed P33
+        # probe, r ~ 4 cm), not the growth of those same shots: near threshold the two can differ by ~2x.
         puffs = np.array([p for _, _, p in pairs], dtype=float)
-        gam_exp = np.zeros(len(pairs), dtype=float)
-        stable = np.zeros(len(pairs), dtype=bool)
         cwm_nosh = np.zeros(len(pairs), dtype=float)
         cwm_shc = np.zeros(len(pairs), dtype=float)
 
         r_grid = jst.DEFAULT_R_GRID_CM
         for i, (ir, _, _) in enumerate(pairs):
-            if float(onf[f"{ir}__unstable_frac"]) == 0.0:
-                stable[i] = True
-                gam_exp[i] = 0.0
-            else:
-                gam_exp[i] = float(onf[f"{ir}__gamma_med_s"]) * 1e-3
-
             rs = int(pf[f"{ir}__ref_sweep_idx"])
             x = pf[f"{ir}__x_cm"]
             xc = float(pf[f"{ir}__x_center_cm"])
@@ -810,27 +833,27 @@ def plot_shear_gating(
     ax_a.plot(r_cm[m_r], v_exb_cw[m_r], "s--", color="#dc2626", lw=1.9, ms=5.4, label=r"P29 $E\times B$")
     ax_a.axhline(0.0, color="0.55", lw=0.8)
     ax_a.set_xlim(0.5, 12.2)
-    ax_a.set_ylim(-0.25, 2.40)
+    ax_a.set_ylim(-1.05, 3.05)
     ax_a.set_xlabel(r"Radius $r$ [cm]")
     ax_a.set_ylabel(r"CW rotation speed $v_\theta$ [km/s]")
     ax_a.grid(alpha=0.25)
     ax_a.legend(loc="upper right", frameon=True, framealpha=0.92)
     ax_a.set_title(f"(a) Azimuthal Flow Profile ({prof_lbl})", fontweight="bold")
 
-    u = ~stable
-    ax_b.plot(puffs, cwm_nosh, "^:", color="#64748b", lw=1.8, ms=5.8, label="Theory: CWM (no shear)")
-    ax_b.plot(puffs, cwm_shc, "s-", color="#1d4ed8", lw=2.0, ms=5.8, label="Theory: CWM (+shear, cent.)")
-    if np.any(u):
-        ax_b.plot(puffs[u], gam_exp[u], "o-", color="#dc2626", lw=2.0, ms=6.4, label=r"Experiment: measured $\gamma$")
-    if np.any(stable):
-        ax_b.plot(puffs[stable], gam_exp[stable], "o", mfc="white", mec="#dc2626", mew=1.8, ms=6.6, zorder=5)
+    theory_handles = [
+        ax_b.plot(puffs, cwm_nosh, "^:", color="#64748b", lw=1.8, ms=5.8, label="Theory: CWM (no shear)")[0],
+        ax_b.plot(puffs, cwm_shc, "s-", color="#1d4ed8", lw=2.0, ms=5.8, label="Theory: CWM (+shear, cent.)")[0],
+    ]
+    exp_handles = _draw_campaign_growth(
+        ax_b, jon.campaign_growth_by_puff(onset_path, b0_g=float(b0_g)), prefix="Experiment: ")
     ax_b.set_xlim(21.5, 46.5)
-    ax_b.set_ylim(-0.4, 10.2)
+    ax_b.set_ylim(-0.4, 14.0)   # headroom: the legend sits above the data
     ax_b.set_xticks([23, 25, 30, 35, 40, 45])
     ax_b.set_xlabel("Gas puff duration [ms]")
     ax_b.set_ylabel(r"Growth rate $\gamma$ [ms$^{-1}$]")
     ax_b.grid(alpha=0.25)
-    ax_b.legend(loc="upper right", frameon=True, framealpha=0.92)
+    ax_b.legend(handles=theory_handles + exp_handles, loc="upper right", frameon=True,
+                framealpha=0.92, fontsize=8.0)
     ax_b.set_title("(b) 1-D Radial CWM Theory vs. Experiment", fontweight="bold")
 
     finalize_figure(fig, save_fig=_resolve_save(save_fig, "fig2_3_shear_gating"), show=show, dpi=dpi)
@@ -1644,7 +1667,7 @@ FIGURES: dict[str, FigureSpec] = {
         plot_puff_scaling,
         "fig2_1_puff_scaling.png",
         "Finding #2",
-        "Gas-puff scan (23-45 ms): stacked P33 Isat traces, ensemble PSD, and growth-rate window",
+        "Gas-puff scan (23-45 ms): parked-P33 Isat traces and spectrum at r ~ 4 cm, and campaign growth rate",
     ),
     "fig2_2_b0_scaling": FigureSpec(
         plot_b0_scaling,
@@ -1656,7 +1679,7 @@ FIGURES: dict[str, FigureSpec] = {
         plot_shear_gating,
         "fig2_3_shear_gating.png",
         "Finding #2",
-        "Strictly pre-onset azimuthal flow profile and 1-D radial CWM theory vs. experiment",
+        "Pre-onset azimuthal flow profile and 1-D radial CWM theory vs. campaign growth rate",
     ),
     "fig3_1_bdot_structure_pol": FigureSpec(
         plot_bdot_structure_pol,
@@ -1674,7 +1697,7 @@ FIGURES: dict[str, FigureSpec] = {
         plot_alfven_spindown,
         "fig5_1_alfven_spindown.png",
         "Finding #4",
-        "Fast post-bias azimuthal flow unwinding and Alfven transit-time scaling",
+        "Fast post-bias coupled turn-off flow decay and tau_A comparison",
     ),
     "fig5_2_slow_tail_pedersen": FigureSpec(
         plot_slow_tail_pedersen,
