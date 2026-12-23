@@ -123,6 +123,17 @@ def _lookup_triad(res, f1_hz, f2_hz, tol_hz):
     return b2_val, biphase
 
 
+def _lookup_triad_neighborhood(res, f1_hz, f2_hz, half_bins=1):
+    """Maximum finite ``b2`` in the ``(2*half_bins+1)^2`` neighborhood around ``(f1_hz, f2_hz)``."""
+    i = int(np.argmin(np.abs(res.f1 - f1_hz)))
+    j = int(np.argmin(np.abs(res.f2 - f2_hz)))
+    i0, i1 = max(0, i - int(half_bins)), min(res.f1.size, i + int(half_bins) + 1)
+    j0, j1 = max(0, j - int(half_bins)), min(res.f2.size, j + int(half_bins) + 1)
+    patch = res.b2[i0:i1, j0:j1]
+    fin = patch[np.isfinite(patch)]
+    return float(np.max(fin)) if fin.size else np.nan
+
+
 def _lookup_1d(freq, vals, target_hz, tol_hz):
     i = int(np.argmin(np.abs(freq - target_hz)))
     if abs(freq[i] - target_hz) > tol_hz:
@@ -228,6 +239,10 @@ def analyze_bicoherence_stack(t_s, stack, *, f0_hz=None, nperseg=NPERSEG,
     b2_h2_shuf, _ = _lookup_triad(res_shuf, k2_a * df_hz, k2_b * df_hz, tol_hz)
     b2_h3, biphase_h3 = _lookup_triad(res, k3_a * df_hz, k3_b * df_hz, tol_hz)
     b2_h3_shuf, _ = _lookup_triad(res_shuf, k3_a * df_hz, k3_b * df_hz, tol_hz)
+    b2_h2_max3x3 = _lookup_triad_neighborhood(res, k2_a * df_hz, k2_b * df_hz, half_bins=1)
+    b2_h2_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k2_a * df_hz, k2_b * df_hz, half_bins=1)
+    b2_h3_max3x3 = _lookup_triad_neighborhood(res, k3_a * df_hz, k3_b * df_hz, half_bins=1)
+    b2_h3_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k3_a * df_hz, k3_b * df_hz, half_bins=1)
 
     pk_b2, pk_f1, pk_f2, pk_f3, pk_shuf = _peak_triad(
         res, res_shuf, symmetric=True, positive_only=True,
@@ -269,9 +284,13 @@ def analyze_bicoherence_stack(t_s, stack, *, f0_hz=None, nperseg=NPERSEG,
         "pc_R_h3": _lookup_1d(pc.freq, pc.consistency, k3_sum * df_hz, tol_hz),
         "b2_h2": b2_h2,
         "b2_h2_shuf": b2_h2_shuf,
+        "b2_h2_max3x3": b2_h2_max3x3,
+        "b2_h2_shuf_max3x3": b2_h2_shuf_max3x3,
         "biphase_h2_deg": biphase_h2,
         "b2_h3": b2_h3,
         "b2_h3_shuf": b2_h3_shuf,
+        "b2_h3_max3x3": b2_h3_max3x3,
+        "b2_h3_shuf_max3x3": b2_h3_shuf_max3x3,
         "biphase_h3_deg": biphase_h3,
         "b2_peak": pk_b2,
         "b2_peak_f1_hz": pk_f1,
@@ -314,15 +333,23 @@ def analyze_cross_bicoherence_stacks(t_s, stack_x, stack_y, stack_z, *, f0_hz,
     b2_h2_shuf, _ = _lookup_triad(res_shuf, k2_a * df_hz, k2_b * df_hz, tol_hz)
     b2_h3, biphase_h3 = _lookup_triad(res, k3_a * df_hz, k3_b * df_hz, tol_hz)
     b2_h3_shuf, _ = _lookup_triad(res_shuf, k3_a * df_hz, k3_b * df_hz, tol_hz)
+    b2_h2_max3x3 = _lookup_triad_neighborhood(res, k2_a * df_hz, k2_b * df_hz, half_bins=1)
+    b2_h2_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k2_a * df_hz, k2_b * df_hz, half_bins=1)
+    b2_h3_max3x3 = _lookup_triad_neighborhood(res, k3_a * df_hz, k3_b * df_hz, half_bins=1)
+    b2_h3_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k3_a * df_hz, k3_b * df_hz, half_bins=1)
     pk_b2, pk_f1, pk_f2, pk_f3, pk_shuf = _peak_triad(res, res_shuf, symmetric=False)
     return {
         "n_avg": int(res.n_avg),
         "threshold": float(res.threshold),
         "b2_h2": b2_h2,
         "b2_h2_shuf": b2_h2_shuf,
+        "b2_h2_max3x3": b2_h2_max3x3,
+        "b2_h2_shuf_max3x3": b2_h2_shuf_max3x3,
         "biphase_h2_deg": biphase_h2,
         "b2_h3": b2_h3,
         "b2_h3_shuf": b2_h3_shuf,
+        "b2_h3_max3x3": b2_h3_max3x3,
+        "b2_h3_shuf_max3x3": b2_h3_shuf_max3x3,
         "biphase_h3_deg": biphase_h3,
         "b2_peak": pk_b2,
         "b2_peak_f1_hz": pk_f1,
@@ -623,7 +650,7 @@ def print_summary(npz_path=None):
         npz_path = os.path.join(DATA_DIR, OUT_NAME)
     with np.load(npz_path, allow_pickle=False) as d:
         print("\n=== 1. Stationary Isat Auto-Bicoherence (2.24-4.80 ms, df=390.6 Hz, 1 seg/shot; post=Y if t_on<=2.24 ms) ===")
-        print("Run  Grp       Puff   B0 post   N  thr    f0   A2/A1  b2(h2)  shuf  phi2  b2(h3)  shuf  R(f0) R(2f) Rthr | Peak (f1,f2)->f3  b2pk")
+        print("Run  Grp       Puff   B0 post   N  thr    f0   A2/A1  b2(h2)  shuf  phi2  b2(h3)  3x3   shuf  R(f0) R(2f) Rthr | Peak (f1,f2)->f3  b2pk")
         for spec in jon.ONSET_RUNS:
             p = f"auto_{spec.run_num}__"
             if f"{p}b2_h2" not in d:
@@ -641,6 +668,7 @@ def print_summary(npz_path=None):
             s2 = float(d[f"{p}b2_h2_shuf"])
             ph2 = float(d[f"{p}biphase_h2_deg"])
             b3 = float(d[f"{p}b2_h3"])
+            b3_3 = float(d[f"{p}b2_h3_max3x3"]) if f"{p}b2_h3_max3x3" in d else np.nan
             s3 = float(d[f"{p}b2_h3_shuf"])
             r1 = float(d[f"{p}pc_R_h1"])
             r2 = float(d[f"{p}pc_R_h2"])
@@ -650,9 +678,10 @@ def print_summary(npz_path=None):
             pf2 = float(d[f"{p}b2_peak_f2_hz"]) / 1e3
             pf3 = float(d[f"{p}b2_peak_f3_hz"]) / 1e3
             ph2_s = f"{ph2:+5.0f}" if np.isfinite(ph2) else "  nan"
+            b3_3s = f"{b3_3:5.3f}" if np.isfinite(b3_3) else "  ---"
             print(
                 f" {r:2s}  {grp:9s} {puff:4.0f} {b0:4.0f}   {post_flag}  {n:3d} {thr:.3f} {f0:5.2f}  {a21:5.2f}   "
-                f"{b2:5.3f} {s2:5.3f} {ph2_s}   {b3:5.3f} {s3:5.3f}  {r1:5.2f} {r2:5.2f} {rthr:4.2f} | "
+                f"{b2:5.3f} {s2:5.3f} {ph2_s}   {b3:5.3f} {b3_3s} {s3:5.3f}  {r1:5.2f} {r2:5.2f} {rthr:4.2f} | "
                 f"({pf1:4.1f},{pf2:+5.1f})->{pf3:4.1f} {pk:5.3f}"
             )
 

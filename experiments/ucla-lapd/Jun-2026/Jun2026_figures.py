@@ -1117,7 +1117,7 @@ def plot_alfven_spindown(
     show=False,
     dpi=220,
 ):
-    """2-panel fast post-bias flow unwinding and Alfvén transit-time scaling."""
+    """2-panel fast post-bias flow decay transient (coupled drive+plasma) and tau_A comparison."""
     import Jun2026_spindown as jsd
 
     ddir = data_dir or jsd.DATA_DIR
@@ -1131,7 +1131,7 @@ def plot_alfven_spindown(
         ("05", "45 ms", "#c62828", "-"),
     )
     offsets = {
-        23: (6, -11), 24: (-16, 8), 25: (6, -11),
+        23: (6, -11), 24: (-8, -14), 25: (6, -11),
         30: (-20, 7), 35: (-14, 8), 40: (5, -12), 45: (-20, 7),
     }
 
@@ -1157,7 +1157,7 @@ def plot_alfven_spindown(
         ax1.text(3.0, -0.575, "Bias off", fontsize=8.3, color="#333333", va="bottom", ha="left")
         ax1.set_xlabel(r"Time After Bias Turn-Off $t - t_{\mathrm{off}}$ [$\mu$s]")
         ax1.set_ylabel(r"Azimuthal Flow $M_\theta$")
-        ax1.set_title("(a) Fast Post-Bias Flow Unwinding", loc="left", fontweight="bold")
+        ax1.set_title("(a) Fast Post-Bias Flow Decay (Coupled Turn-Off)", loc="left", fontweight="bold")
         ax1.set_xlim(-40, 175)
         ax1.set_ylim(-0.60, 0.14)
         ax1.grid(True, alpha=0.25, ls=":")
@@ -1174,7 +1174,7 @@ def plot_alfven_spindown(
                          fontsize=8.2, color="#333333")
         ax2.set_xlabel(r"Alfvén Transit Time $\tau_A = L_\parallel / v_A$ [$\mu$s]")
         ax2.set_ylabel(r"Fast Spin-Down Time $\tau_{\mathrm{fast}}$ [$\mu$s]")
-        ax2.set_title(r"(b) Spin-Down Scaling with $\tau_A \propto \sqrt{n_e}$", loc="left", fontweight="bold")
+        ax2.set_title(r"(b) Apparent $\tau_{\mathrm{fast}}$ vs. $\tau_A \propto \sqrt{n_e}$", loc="left", fontweight="bold")
         ax2.set_xlim(33, 66)
         ax2.set_ylim(0, 68)
         ax2.grid(True, alpha=0.25, ls=":")
@@ -1258,10 +1258,10 @@ def plot_slow_tail_pedersen(
         ax2.set_ylabel(r"Pedersen Conductivity $\sigma_P$ [S/m]")
         ax2.set_title("(b) Classical Ion-Neutral Pedersen Shortfall", loc="left", fontweight="bold")
         ax2.set_xlim(22.5, 46.5)
-        ax2.set_ylim(0.0, 0.175)
+        ax2.set_ylim(0.0, 0.135)
         ax2.set_xticks([25, 30, 35, 40, 45])
         ax2.grid(True, alpha=0.25, ls=":")
-        ax2.legend(frameon=False, loc="center right")
+        ax2.legend(frameon=False, loc="upper right")
 
         finalize_figure(fig, save_fig=_resolve_save(save_fig, "fig5_2_slow_tail_pedersen"), show=show, dpi=dpi, tight_layout=False)
 

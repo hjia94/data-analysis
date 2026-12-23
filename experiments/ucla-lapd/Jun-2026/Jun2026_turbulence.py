@@ -114,6 +114,9 @@ CROSSPHASE_RUNS = (("01", 25.0), ("02", 30.0), ("03", 35.0), ("04", 40.0))
 
 TARGET_FS_PSD_HZ = 200e3         # 200 kHz -> Nyquist 100 kHz (resolves 1..70 kHz)
 TARGET_FS_TRANSPORT_HZ = 100e3   # 100 kHz (10 us block-mean) for transport & cross-phase
+# Below this phase-locking value a cross-phase is a noise angle and is stored as NaN
+# (Run 03 growth phase: PLV 0.07, which used to produce a spurious growth -> saturation phase shift).
+PLV_MIN_LOCK = 0.30
 DEFAULT_MAX_SHOTS = 80
 RUN32_RADIAL_BANDS = ((1.5, 2.5), (2.5, 3.5), (3.5, 4.5), (4.5, 5.5), (5.5, 7.0))
 RUN32_F0_BAND_HZ = (2000.0, 6500.0)
@@ -554,6 +557,13 @@ def analyze_growth_vs_sat_crossphase(data_dir=DATA_DIR, *, max_shots=60,
             plv_e, phi_e, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=m_early)
             plv_s, phi_s, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=m_late)
 
+            if not (np.isfinite(plv_g) and plv_g >= PLV_MIN_LOCK):
+                phi_g = np.nan
+            if not (np.isfinite(plv_e) and plv_e >= PLV_MIN_LOCK):
+                phi_e = np.nan
+            if not (np.isfinite(plv_s) and plv_s >= PLV_MIN_LOCK):
+                phi_s = np.nan
+
             shift_gs = _wrap_deg(phi_s - phi_g) if (np.isfinite(phi_s) and np.isfinite(phi_g)) else np.nan
             shift_es = _wrap_deg(phi_s - phi_e) if (np.isfinite(phi_s) and np.isfinite(phi_e)) else np.nan
             p = f"xph_{rnum}_{tag}__"
@@ -679,13 +689,16 @@ def _eich_manz_shear_transfer(
     b_sign_z=+1,
     wall_r_max_cm=4.5,
 ):
-    """Physical-velocity Reynolds transfer & Eich-Manz (NF 2021, Eq. H.2) ratio ``P_EM / (gamma E_t)``.
+    """Physical-velocity Reynolds transfer & Eich-Manz (NF 2021, Eq. H.2) ratio ``P_EM / (2 * gamma * E_t)``.
 
     Uses Cauchy-Schwarz-consistent band-mean fluctuation kinetic energy
     ``E_t = 0.5 * (<dM_r^2> + <dM_theta^2>) * c_s(r)^2`` and mass-weighted
     cylindrical integration ``int n_0(r) * P_EM(r) * r dr / int n_0(r) * E_t(r) * r dr``
     with mean-flow-budget sign ``P_EM = +<dv_r dv_theta> * r * d(v_theta / r) / dr``
     (positive = turbulence feeds mean shear flow, opposite sign to ``P_shear``).
+    Because ``gamma_sh = P_EM / E_t`` is an **energy** transfer rate while
+    ``gamma_exp`` is an **amplitude** growth rate (``d ln E_t / dt = 2 * gamma``),
+    the dimensionless comparison ratio divides by ``2 * gamma_ref``.
 
     Evaluates both radial-``Te(r)``-rescaled Mach velocity (``gamma = 1`` isothermal
     and ``gamma = 5/3`` adiabatic) and independent Langmuir-probe ``v_ExB = -Er / B0``
@@ -755,7 +768,7 @@ def _eich_manz_shear_transfer(
     _, g_exb_bb, g_exb_bb_w = _rate(rs_bb, et_bb, cs1, gE_exb)
 
     def _ratio(g_sh, g_ref):
-        return float(g_sh / g_ref) if (np.isfinite(g_sh) and np.isfinite(g_ref) and g_ref > 0.0) else np.nan
+        return float(g_sh / (2.0 * g_ref)) if (np.isfinite(g_sh) and np.isfinite(g_ref) and g_ref > 0.0) else np.nan
 
     return {
         "te_band_ev": te,
@@ -886,10 +899,10 @@ def analyze_run32_transport_and_reynolds(data_dir=DATA_DIR, *, cal_npz=None,
     my_m = _nanmean_rows(my_n[:, m_on])
     dmx_m = mx_m - _nanmean_rows(mx_n[:, m_pre]) if np.any(m_pre) else mx_m
     dmy_m = my_m - _nanmean_rows(my_n[:, m_pre]) if np.any(m_pre) else my_m
-    # Velocities FIRST, positions SECOND! Fit center on pre-bias-subtracted dM so
-    # uniform kappa/background offsets do not shift the zero-rotation point.
+    # Velocities FIRST, positions SECOND! Fit center AND project polar mean flow on
+    # pre-bias-subtracted dM so uniform kappa/background offsets do not bias either.
     cx, cy, ratio = find_flow_centre(dmx_m, dmy_m, px_n, py_n)
-    _, mth_mean = polar_components(mx_m, my_m, px_n, py_n, (cx, cy))
+    _, mth_mean = polar_components(dmx_m, dmy_m, px_n, py_n, (cx, cy))
     rr_n = np.hypot(px_n - cx, py_n - cy)
 
     # 2. Read raw Run 32 6-tip Mach fluctuations + stationary P29-R ref (from HDF5 wiring)
@@ -1095,10 +1108,21 @@ def analyze_run32_transport_and_reynolds(data_dir=DATA_DIR, *, cal_npz=None,
                         ne_band[bi] = float(np.nanmedian(pf["03__ne"][mb, ir03]))
                         er_band[bi] = float(np.nanmedian(pf["03__er_r_v_cm"][mb, ir03]))
     onset_p = os.path.join(data_dir, jon.OUT_NAME)
+    gamma_exp_lo = np.nan
+    gamma_exp_hi = np.nan
+    gamma_exp_r32 = np.nan
     if os.path.isfile(onset_p):
+        by_puff = jon.campaign_growth_by_puff(onset_p, b0_g=800.0)
+        pg35 = by_puff.get(35.0)
+        if pg35 is not None and np.isfinite(pg35.gamma_s):
+            gamma_exp_ref = float(pg35.gamma_s)
+            gamma_exp_lo = float(pg35.lo_s)
+            gamma_exp_hi = float(pg35.hi_s)
         with np.load(onset_p, allow_pickle=True) as of:
-            if "03__gamma_med_s" in of.files:
+            if not np.isfinite(gamma_exp_ref) and "03__gamma_med_s" in of.files:
                 gamma_exp_ref = float(of["03__gamma_med_s"])
+            if "32__gamma_med_s" in of.files:
+                gamma_exp_r32 = float(of["32__gamma_med_s"])
     stab_p = os.path.join(data_dir, "stability_linear_jun2026.npz")
     if os.path.isfile(stab_p):
         with np.load(stab_p, allow_pickle=True) as sf:
@@ -1109,6 +1133,43 @@ def analyze_run32_transport_and_reynolds(data_dir=DATA_DIR, *, cal_npz=None,
         te_band, ne_band, er_band,
         b0_g=800.0, gamma_exp_s=gamma_exp_ref, gamma_cwm_s=gamma_cwm_ref,
     )
+
+    # +-0.25 cm center-shift sensitivity for Mach-derived mean-flow shear transfer
+    cs_band = np.asarray(em_res["cs1_band_m_s"], dtype=float)
+    r_m_arr = r_mids * 1e-2
+    w_mass = np.where(np.isfinite(ne_band) & (ne_band > 0.0), ne_band, np.nan)
+    p_sh_shifts, g_sh_shifts = [], []
+    for dx_s, dy_s in ((0.0, 0.0), (0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)):
+        rr_s = np.hypot(px_n - (cx + dx_s), py_n - (cy + dy_s))
+        _, mth_s = polar_components(dmx_m, dmy_m, px_n, py_n, (cx + dx_s, cy + dy_s))
+        mb_s = np.array([
+            float(np.median(mth_s[(rr_s >= r0) & (rr_s < r1) & np.isfinite(mth_s)]))
+            if np.any((rr_s >= r0) & (rr_s < r1) & np.isfinite(mth_s)) else np.nan
+            for r0, r1 in bands
+        ], dtype=float)
+        p_s = reynolds_shear_production(r_mids, rs_f0_band, mb_s)
+        p_sh_shifts.append(float(p_s.p_shear_integrated))
+        v_ms = mb_s * cs_band
+        ok_v = np.isfinite(v_ms) & np.isfinite(r_m_arr) & (r_m_arr > 0.0)
+        gE_s = np.full_like(r_m_arr, np.nan)
+        if int(np.sum(ok_v)) >= 2:
+            gE_s[ok_v] = r_m_arr[ok_v] * np.gradient(v_ms[ok_v] / r_m_arr[ok_v], r_m_arr[ok_v])
+        p_em_s = rs_f0_band * (cs_band ** 2) * gE_s
+        et_p_s = et_f0_band * (cs_band ** 2)
+        ok_e = np.isfinite(p_em_s) & np.isfinite(et_p_s) & np.isfinite(w_mass) & (et_p_s > 0.0)
+        if int(np.sum(ok_e)) >= 2:
+            den_e = float(trapezoid(w_mass[ok_e] * et_p_s[ok_e] * r_m_arr[ok_e], r_m_arr[ok_e]))
+            g_sh_shifts.append(float(trapezoid(w_mass[ok_e] * p_em_s[ok_e] * r_m_arr[ok_e], r_m_arr[ok_e]) / den_e) if den_e > 0.0 else np.nan)
+    p_sh_arr = np.asarray(p_sh_shifts, dtype=float)
+    g_sh_arr = np.asarray(g_sh_shifts, dtype=float)
+    p_sh_fin = p_sh_arr[np.isfinite(p_sh_arr)]
+    g_sh_fin = g_sh_arr[np.isfinite(g_sh_arr)]
+    p_sh_min = float(p_sh_fin.min()) if p_sh_fin.size else np.nan
+    p_sh_max = float(p_sh_fin.max()) if p_sh_fin.size else np.nan
+    p_sh_flips = bool(p_sh_fin.size >= 2 and (p_sh_min < 0.0 < p_sh_max))
+    g_sh_min = float(g_sh_fin.min()) if g_sh_fin.size else np.nan
+    g_sh_max = float(g_sh_fin.max()) if g_sh_fin.size else np.nan
+    g_sh_flips = bool(g_sh_fin.size >= 2 and (g_sh_min < 0.0 < g_sh_max))
 
     # Finite-probe-size grad(n) artifact benchmark for typical Mach tip separations d = 0.3, 0.5 cm.
     # Under Hutchinson's law M = -K_H * ln(I_+ / (kappa I_-)) with K_H = M_c = 0.45:
@@ -1178,6 +1239,15 @@ def analyze_run32_transport_and_reynolds(data_dir=DATA_DIR, *, cal_npz=None,
     }
     for k_em, v_em in em_res.items():
         out32[f"r32__{k_em}"] = v_em
+    out32["r32__gamma_exp_lo_s"] = gamma_exp_lo
+    out32["r32__gamma_exp_hi_s"] = gamma_exp_hi
+    out32["r32__gamma_exp_r32_s"] = gamma_exp_r32
+    out32["r32__p_shear_center_shift_min"] = p_sh_min
+    out32["r32__p_shear_center_shift_max"] = p_sh_max
+    out32["r32__p_shear_center_shift_flips_sign"] = p_sh_flips
+    out32["r32__gamma_sh_mach_center_shift_min_s"] = g_sh_min
+    out32["r32__gamma_sh_mach_center_shift_max_s"] = g_sh_max
+    out32["r32__gamma_sh_mach_center_shift_flips_sign"] = g_sh_flips
     for k_st, v_st in r32_steep.items():
         out32[f"r32__steep_{k_st}"] = v_st
     for t_st, v_lk in r32_steep_locked.items():
@@ -1858,14 +1928,24 @@ def print_summary(res):
             f"shear={res['r32__shear_per_cm'][i]:+.4f} -> P_sh={res['r32__p_shear_local'][i]:+.2e}"
         )
     if "r32__gamma_sh_mach_f0_s" in res and np.isfinite(float(res["r32__gamma_sh_mach_f0_s"])):
+        g_r32 = float(res["r32__gamma_exp_r32_s"]) if "r32__gamma_exp_r32_s" in res else np.nan
+        r32_s = f" (Run 32 = {g_r32*1e-3:.2f})" if np.isfinite(g_r32) else ""
+        flip_s = ""
+        if "r32__gamma_sh_mach_center_shift_min_s" in res:
+            flip_s = (
+                f"\n    Mach +-0.25 cm center shift: gamma_sh=[{float(res['r32__gamma_sh_mach_center_shift_min_s'])*1e-3:+.2f}, "
+                f"{float(res['r32__gamma_sh_mach_center_shift_max_s'])*1e-3:+.2f}] ms^-1 "
+                f"(flips_sign={bool(res['r32__gamma_sh_mach_center_shift_flips_sign'])})"
+            )
         print(
-            f"  Eich-Manz Eq.(H.2) physical-velocity P_EM/(gamma*E_t) [mass-w, vs EXP Run 03 = {float(res['r32__gamma_exp_ref_s'])*1e-3:.2f} ms^-1]:\n"
+            f"  Eich-Manz Eq.(H.2) physical-velocity P_EM/(2*gamma*E_t) [mass-w, vs EXP 35 ms campaign = {float(res['r32__gamma_exp_ref_s'])*1e-3:.2f} ms^-1{r32_s}]:\n"
             f"    Mach v_th(r) (gam=1):   f0 full={float(res['r32__gamma_sh_mach_f0_s'])*1e-3:+.2f} ms^-1 "
             f"(R_exp={float(res['r32__R_em_mach_f0_vs_exp']):+.2f}, wall={float(res['r32__R_em_mach_f0_wall_vs_exp']):+.2f}, "
             f"R_cwm={float(res['r32__R_em_mach_f0_vs_cwm']):+.2f}) | BB(1-25kHz) R_exp={float(res['r32__R_em_mach_bb_vs_exp']):+.2f}\n"
             f"    LP v_ExB (cs&K_H inv):  f0 full={float(res['r32__gamma_sh_exb_f0_s'])*1e-3:+.2f} ms^-1 "
             f"(R_exp={float(res['r32__R_em_exb_f0_vs_exp']):+.2f}, wall={float(res['r32__R_em_exb_f0_wall_vs_exp']):+.2f}, "
             f"R_cwm={float(res['r32__R_em_exb_f0_vs_cwm']):+.2f}) | BB(1-25kHz) R_exp={float(res['r32__R_em_exb_bb_vs_exp']):+.2f}"
+            f"{flip_s}"
         )
 
     if "spec_02__biphase_deg" in res:

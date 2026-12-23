@@ -1,40 +1,33 @@
 """Jun-2026 post-bias Mach spin-down, Pedersen closure bounds, and neutral-drag test.
 
 Measures high-resolution post-bias azimuthal flow relaxation after Port-35 bias
-turn-off (pulser 90->10% fall time ``~0.2 us`` on ``biasscope``) across all
-seven 800 G gas-puff runs (Mach line Runs ``08–14``, 23–45 ms, plus 3-D Mach
-plane Run ``32`` at 35 ms), separating two distinct physical timescales:
+turn-off across all seven 800 G gas-puff runs (Mach line Runs ``08–14``,
+23–45 ms, plus 3-D Mach plane Run ``32`` at 35 ms), separating two regimes:
 
-1. **Fast spin-down (``5.012–5.085 ms``, ``tau_fast = 13 -> 37 us``):** Scales
-   with the Alfvén transit time ``L_par / v_A ~ sqrt(n_e)``
-   (``tau_fast / (L_par / v_A) ~ 0.55–0.61`` on Runs 11–14), with a visible
-   ``~80 us`` (``2 L_par / v_A``) Alfvén bounce echo on low-puff Runs 08–10.
-   This is torsional Alfvén unwinding once Port-35 bias drops to ground, *not*
-   ion-neutral drag.
+1. **Fast turn-off transient (``5.012–5.085 ms``, ``tau_fast = 13 -> 37 us``):**
+   **Not a free response.** Raw ``biasscope`` ``V_2in`` undergoes a brief
+   ``~0.2 us`` inductive undershoot at ``5.006 ms``, spikes back above
+   ``2x`` its on-level, remains at ``~130–140%`` when the fast fit starts at
+   ``5.012 ms``, and settles over ``~10–39 us`` (last-crossing 90->10%).
+   The plasma decays together with its drive, so ``tau_fast`` is a coupled
+   drive+plasma turn-off transient rather than proof of free Alfvénic
+   unwinding.
 2. **Slow post-overshoot relaxation (``~5.2–7.9 ms``, ``nu_slow = 0.55–2.0 ms^-1``):**
-   Exponential relaxation (``R^2 = 0.99–1.00`` on Runs 09–14, matching Run 32's
-   2-D plane) of the small post-turnoff reversal tail. Because radial refilling
-   of the hollow profile also contributes after turn-off, ``nu_slow`` is an
-   **upper bound** on ion-neutral charge-exchange drag ``nu_in`` (Run 08 at
-   23 ms has a flat slow tail ``R^2 < 0.8`` and is left ``NaN``, never guessed).
+   After ``V_2in`` has settled to ``<= 2%`` of its on-level, the reversal tail
+   decays exponentially (``R^2 = 0.99–1.00`` on Runs 09–14, matching Run 32's
+   2-D plane). Because radial refilling of the hollow profile also contributes
+   after turn-off, ``nu_slow`` is an **upper bound** on ion-neutral
+   charge-exchange drag ``nu_in`` (Run 08 at 23 ms has a flat slow tail
+   ``R^2 < 0.8`` and is left ``NaN``, never guessed).
 3. **Rigorous bound-direction physics tests:**
-   Because ``nu_in <= nu_slow`` is an *upper* bound:
-   - ``sigma_P,in <= sigma_P,in(nu_slow)`` is an **upper bound**, which comes
-     out **5x–30x below** the radial conductivity ``sigma_P,req`` needed to
-     close the 39–57 A bias current even over the full 14 m column — proving
-     classical ion-neutral Pedersen drag *cannot* carry the DC bias current.
-   - ``L_pen = r_wall * sqrt(sigma_par / sigma_P,in)`` is a **lower bound**
-     (``L_pen >= 7.6–51 m``); it does *not* prove ``L_pen < 14 m``.
+   Using the geometric fraction of the 4" annulus lying inside ``r_wall``
+   (``30.0%`` at ``r_wall = 3.5 cm``) to estimate enclosed radial current
+   ``I_enc = I_2in + f_4in * I_4in``:
+   - ``sigma_P,in <= sigma_P,in(nu_slow)`` is an **upper bound**, which remains
+     well below ``sigma_P,req`` (``sigma_P,in / sigma_P,req <= 5–35%``).
+   - ``L_pen = r_wall * sqrt(sigma_par / sigma_P,in)`` is a **lower bound**.
    - Cross-field ion-neutral Pedersen vs. parallel shorting
-     ``(L_par / (pi * L_pen))^2 <= 0.008–0.34`` and ``nu_in / Omega_ci <= 1e-3``
-     are **upper bounds** showing parallel shorting dominates ion-neutral
-     Pedersen charge separation across Runs 09–14.
-   - Stability growth rates at ``nu_in = nu_slow`` represent **maximum possible
-     neutral damping** (lower-bound ``gamma``): even at this maximum damping,
-     1-D bulk current-convective (`Ax Bsh+CC`) stays strongly unstable at
-     40–45 ms (`+10.9 to +11.9 ms^-1`), while `Rad+Sh+C` at 24 ms remains
-     unstable (`+1.10 ms^-1`); quenching of `Rad+Sh+C` / `Ax Bsh+R4` at 45 ms
-     occurs only near the upper-bound damping limit.
+     ``(L_par / (pi * L_pen))^2`` and ``nu_in / Omega_ci`` are **upper bounds**.
 
 Saves ``spindown_pedersen_jun2026.npz`` in ``DATA_DIR`` and prints a summary.
 
@@ -110,16 +103,19 @@ def _find_excursion_peak(ts, y, baseline, t_lo, t_hi):
 
 
 def extract_biasscope_turnoff(data_dir=DATA_DIR, runs=None, max_shots=20,
-                              biasscope_offset_ms=jmo.BIASSCOPE_OFFSET_MS):
-    """Measure Port-35 ``V_2in`` and ``I_2in`` 90->10% turn-off time [ms] and fall time [us].
+                              biasscope_offset_ms=jmo.BIASSCOPE_OFFSET_MS,
+                              fast_fit_start_ms=DEFAULT_FAST_FIT_MS[0]):
+    """Measure Port-35 ``V_2in`` and ``I_2in`` last-crossing settling times and drive fraction at fit start.
 
     ``biasscope`` triggers at discharge start (1 kA), ``biasscope_offset_ms``
     (12.0 ms in Jun-2026) before bias start (which triggers ``machscope``).
-    Measures across all requested puff-scan runs (default ``06, 00-05``) and
-    returns per-run values plus median summary keys.
+    Uses **last-crossing** settling times (avoiding the ``0.2 us`` inductive
+    undershoot at ``5.006 ms``) and explicitly reports the normalized drive
+    level remaining at ``fast_fit_start_ms`` and ``fast_fit_start_ms + 5 us``.
     """
     run_nums = tuple(riv for _, riv, _ in PUFF_PAIRS) if runs is None else tuple(runs)
     t50_v, fall_v, t50_i, fall_i = [], [], [], []
+    vf_start, vf_plus5, if_start = [], [], []
     per_run = {}
     t_win = (biasscope_offset_ms + 4.8, biasscope_offset_ms + 5.4)
 
@@ -132,28 +128,42 @@ def extract_biasscope_turnoff(data_dir=DATA_DIR, runs=None, max_shots=20,
         ib0, ib1 = clip_time_window(tb, *t_win)
         t_rel_ms = tb[ib0:ib1] * 1e3 - float(biasscope_offset_ms)
 
-        def _fall(sig):
+        def _settle(sig):
             s = np.nanmean(np.asarray(sig, dtype=float), axis=0)[ib0:ib1]
             hi = float(np.mean(s[:20]))
             lo = float(np.mean(s[-20:]))
-            t90 = float(t_rel_ms[np.argmax(s < lo + 0.9 * (hi - lo))])
-            t50 = float(t_rel_ms[np.argmax(s < lo + 0.5 * (hi - lo))])
-            t10 = float(t_rel_ms[np.argmax(s < lo + 0.1 * (hi - lo))])
-            return hi, lo, t50, (t10 - t90) * 1e3
+            norm = (s - lo) / (hi - lo)
+            i90 = np.flatnonzero(norm >= 0.9)
+            i50 = np.flatnonzero(norm >= 0.5)
+            i10 = np.flatnonzero(norm >= 0.1)
+            t90 = float(t_rel_ms[i90[-1]]) if i90.size else np.nan
+            t50 = float(t_rel_ms[i50[-1]]) if i50.size else np.nan
+            t10 = float(t_rel_ms[i10[-1]]) if i10.size else np.nan
+            f0 = float(norm[int(np.argmin(np.abs(t_rel_ms - float(fast_fit_start_ms))))])
+            f5 = float(norm[int(np.argmin(np.abs(t_rel_ms - (float(fast_fit_start_ms) + 0.005))))])
+            return t50, (t10 - t90) * 1e3, f0, f5
 
-        v_hi, v_lo, vt50, vfall = _fall(v2)
-        i_hi, i_lo, it50, ifall = _fall(i2 * jst.BIASSCOPE_SHUNT_A_PER_V)
+        vt50, vfall, vf0, vf5 = _settle(v2)
+        it50, ifall, if0, _ = _settle(i2 * jst.BIASSCOPE_SHUNT_A_PER_V)
         t50_v.append(vt50)
         fall_v.append(vfall)
         t50_i.append(it50)
         fall_i.append(ifall)
+        vf_start.append(vf0)
+        vf_plus5.append(vf5)
+        if_start.append(if0)
         per_run[f"r{rnum}_v2_t50_ms"] = vt50
         per_run[f"r{rnum}_v2_fall_us"] = vfall
         per_run[f"r{rnum}_i2_fall_us"] = ifall
+        per_run[f"r{rnum}_v2_frac_at_fit_start"] = vf0
+        per_run[f"r{rnum}_v2_frac_at_fit_start_plus_5us"] = vf5
+        per_run[f"r{rnum}_i2_frac_at_fit_start"] = if0
 
+    v2_med_start = float(np.median(vf_start))
     return {
         "runs": ",".join(run_nums),
         "biasscope_offset_ms": float(biasscope_offset_ms),
+        "fast_fit_start_ms": float(fast_fit_start_ms),
         "v2_t50_med_ms": float(np.median(t50_v)),
         "v2_t50_ptp_us": float(np.ptp(t50_v) * 1e3),
         "v2_fall_90_10_med_us": float(np.median(fall_v)),
@@ -161,6 +171,10 @@ def extract_biasscope_turnoff(data_dir=DATA_DIR, runs=None, max_shots=20,
         "i2_t50_med_ms": float(np.median(t50_i)),
         "i2_fall_90_10_med_us": float(np.median(fall_i)),
         "i2_fall_90_10_max_us": float(np.max(fall_i)),
+        "v2_frac_at_fit_start_med": v2_med_start,
+        "v2_frac_at_fit_start_plus_5us_med": float(np.median(vf_plus5)),
+        "i2_frac_at_fit_start_med": float(np.median(if_start)),
+        "fast_fit_drive_off": bool(v2_med_start < 0.10),
         **per_run,
     }
 
@@ -336,10 +350,16 @@ def analyze_pedersen_and_damping(spindown_runs, data_dir=DATA_DIR, *,
                 f"biased__{riv}__I_2in_delta" in stn.files
                 and f"biased__{riv}__I_4in_delta" in stn.files
             )
-            i_tot = (
-                float(stn[f"biased__{riv}__I_2in_delta"]) + float(stn[f"biased__{riv}__I_4in_delta"])
-                if has_bias else np.nan
-            )
+            r2_m, r4_m = 0.0254, 0.0508
+            frac_4in = float(np.clip((float(r_wall_m) ** 2 - r2_m ** 2) / (r4_m ** 2 - r2_m ** 2), 0.0, 1.0))
+            if has_bias:
+                i2_d = float(stn[f"biased__{riv}__I_2in_delta"])
+                i4_d = float(stn[f"biased__{riv}__I_4in_delta"])
+                i_tot = i2_d + i4_d
+                i_enclosed = i2_d + frac_4in * i4_d
+            else:
+                i_tot = np.nan
+                i_enclosed = np.nan
 
             # Use measured nu_slow strictly as an upper bound when R^2 >= slow_r2_min; else NaN.
             has_nu = bool(
@@ -351,7 +371,7 @@ def analyze_pedersen_and_damping(spindown_runs, data_dir=DATA_DIR, *,
             nu_upper = float(sd["nu_slow_s"]) if has_nu else np.nan
 
             ped = pedersen_closure_diagnostics(
-                i_tot, er_v_m, ne_m3, te_ev, b0_t,
+                i_enclosed, er_v_m, ne_m3, te_ev, b0_t,
                 r_wall_m=r_wall_m, l_par_m=l_par_m,
                 nu_in_s=(nu_upper if has_nu else None),
             )
@@ -405,6 +425,8 @@ def analyze_pedersen_and_damping(spindown_runs, data_dir=DATA_DIR, *,
                 "l_pen_poulos_lower_m": ped["l_pen_poulos_m"],
                 "pedersen_to_parallel_upper": ped["pedersen_to_parallel"],
                 "i_tot_a": float(i_tot),
+                "frac_4in_inside_r_wall": frac_4in,
+                "i_enclosed_a": float(i_enclosed),
                 "er_wall_v_cm": float(er_v_m * 1e-2),
                 "ne_wall_cm3": float(ne_m3 * 1e-6),
                 "te_wall_ev": float(te_ev),
@@ -454,11 +476,18 @@ def print_summary(npz_path=None):
     """Print post-bias Mach spin-down, rigorous Pedersen bounds, and max-damping summary."""
     npz_path = npz_path or os.path.join(DATA_DIR, OUT_NAME)
     with np.load(npz_path, allow_pickle=True) as d:
+        drive_off_s = (
+            f", V2@5.012={float(d['turnoff__v2_frac_at_fit_start_med'])*100:.0f}% "
+            f"(+5us: {float(d['turnoff__v2_frac_at_fit_start_plus_5us_med'])*100:.0f}%, "
+            f"drive_off={bool(d['turnoff__fast_fit_drive_off'])})"
+            if "turnoff__v2_frac_at_fit_start_med" in d.files else ""
+        )
         print(
-            f"\n=== 1. Post-Bias Mach Spin-Down: Fast Alfven Unwinding vs. Slow Relaxation ==="
-            f"\n  Biasscope turn-off ({str(d['turnoff__runs'])}, offset={float(d['turnoff__biasscope_offset_ms']):.1f} ms): "
-            f"V2 t50={float(d['turnoff__v2_t50_med_ms']):.3f} ms (ptp={float(d['turnoff__v2_t50_ptp_us']):.1f} us), "
-            f"90->10% fall med={float(d['turnoff__v2_fall_90_10_med_us']):.1f} us (max={float(d['turnoff__v2_fall_90_10_max_us']):.1f} us)"
+            f"\n=== 1. Post-Bias Mach Spin-Down: Coupled Turn-Off Transient vs. Slow Tail ==="
+            f"\n  Biasscope settling ({str(d['turnoff__runs'])}, offset={float(d['turnoff__biasscope_offset_ms']):.1f} ms): "
+            f"V2 last-t50={float(d['turnoff__v2_t50_med_ms']):.3f} ms (ptp={float(d['turnoff__v2_t50_ptp_us']):.1f} us), "
+            f"90->10% settle med={float(d['turnoff__v2_fall_90_10_med_us']):.1f} us (max={float(d['turnoff__v2_fall_90_10_max_us']):.1f} us)"
+            f"{drive_off_s}"
         )
         if "run32__tau_slow_ms" in d.files:
             print(
@@ -488,9 +517,9 @@ def print_summary(npz_path=None):
                 f"{_fmt(float(d[p+'nu_in_over_omega_ci_upper']), '.5f', 8)}"
             )
 
-        print("\n=== 2. Rigorous Pedersen-Closure Bounds & Max-Damping (nu_in <= nu_slow) Stability ===")
+        print("\n=== 2. Rigorous Pedersen-Closure Bounds (enclosed I_2in + f_4in*I_4in at r_wall) & Max-Damping Stability ===")
         print(
-            f"{'Run':>3} {'Puff':>4} | {'I_tot':>5} {'sigP_rq':>7} {'sigPin<=':>8} {'frac<=':>7} "
+            f"{'Run':>3} {'Puff':>4} | {'I_enc':>5} {'sigP_rq':>7} {'sigPin<=':>8} {'frac<=':>7} "
             f"{'Lpen>=':>6} {'Ped/Par<=':>9} | {'Rad+Sh+C 0->max':>15} | "
             f"{'Ax Bsh+R4 0->max':>16} | {'Ax Bsh+CC 0->max':>16}"
         )
@@ -503,9 +532,10 @@ def print_summary(npz_path=None):
             p = f"puff__{riv}__"
             if f"{p}sigma_p_req_s_m" not in d.files:
                 continue
+            i_key = p + "i_enclosed_a" if (p + "i_enclosed_a") in d.files else p + "i_tot_a"
             print(
                 f"{riv:>3} {float(d[p+'gas_puff_ms']):4.0f} | "
-                f"{_fmt(float(d[p+'i_tot_a']), '.1f', 5)} "
+                f"{_fmt(float(d[i_key]), '.1f', 5)} "
                 f"{_fmt(float(d[p+'sigma_p_req_s_m']), '.3f', 7)} "
                 f"{_fmt(float(d[p+'sigma_p_in_upper_s_m']), '.3f', 8)} "
                 f"{_fmt(float(d[p+'sigma_p_in_upper_over_req']), '.3f', 7)} "

@@ -18,8 +18,8 @@ alongside simultaneous P29-R ``Isat`` (``lpscope/C2``) on the same grid:
    negating *both* ``(Bx, By)`` together leaves ``div/curl``, ``m_J``, and
    ``B_L/B_R`` unchanged while shifting ``J_par`` by 180 deg, so
    ``dphi(J_par - LP)`` is determined modulo 180 deg until at least one
-   in-plane coil's absolute polarity is bench-verified
-   (``abs_coil_polarity_verified=False`` by default).
+   in-plane coil's absolute polarity is verified (``abs_coil_polarity_verified``;
+   ``DEFAULT_ABS_COIL_POLARITY_VERIFIED`` states what the default rests on).
 3. **2-D field-aligned current density** ``J_par = (curl B_perp)_z / mu_0``
    (when calibrated; otherwise uncalibrated ``(G*A)*mu_0*J_par = (curl Phi_perp)_z``
    [V*s/m] with ``bdot_calibrated=False``): azimuthal mode number ``m_J``
@@ -89,9 +89,11 @@ DEFAULT_WINDOW = "hann"
 DEFAULT_B_SIGN_Z = +1             # B0 along +z (North = West x Up)
 DEFAULT_BY_SIGN = +1              # applied sign on By (+1 as-wired, -1 inverted)
 DEFAULT_ON_POLARITY_MISMATCH = "raise"  # "raise" | "flip" | "ignore"
-# Verified in-situ from Run 26 DC bias turn-on/off step: I_int = -25.8 A / +22.1 A
-# (conventional J_z < 0 for electrons into +z Port 35, div/curl = 0.176) and core
-# diamagnetic dB_z = +0.25 G / -0.29 G under DEFAULT_CHANNEL_SIGNS = (-1, -1, +1).
+# Rests on the sign of the Run 26 DC bias-step current alone: I_int < 0 at turn-on, > 0 at
+# turn-off (conventional J_z < 0 for electrons into +z Port 35) under DEFAULT_CHANNEL_SIGNS.
+# The dB_z step does NOT support it: it is the same at core and wall (0.268 vs 0.273 G), i.e. a
+# uniform step, not core diamagnetism, so polarity_dbz_localized_*_ok is False and Bz polarity
+# is untested. Sign only; the absolute scale is a separate, failed check (abs_scale_validated).
 DEFAULT_ABS_COIL_POLARITY_VERIFIED = True
 DEFAULT_MJ_GAMMA2_MIN = 0.5       # transverse B-dot coherence threshold on current-bearing interior
 DEFAULT_GRID_STEP_CM = 1.0
@@ -121,6 +123,11 @@ DEFAULT_DC_OFF_WIN_MS = (4.98, 5.25)
 DEFAULT_DC_SENS_DUR_MS = (0.25, 0.40)         # post-step duration sweep for window-width sensitivity
 DEFAULT_DC_CENTER_XY_CM = (0.0, 0.0)          # Port-35 concentric electrode axis
 DC_ELECTRODE_RADII_CM = (2.54, 5.08, 7.62)    # 2", 4", 6" plate outer radii (1", 2", 3")
+# Disc-shunt reference for the B-dot absolute scale: the only shunt steps saved at the B-dot runs'
+# 35 ms puff are Run 03's, at 800 G. No 600 G reference exists, so Run 31 gets NaN, not a cross-field ratio.
+DC_SHUNT_REF_RUN = "03"
+DC_SHUNT_REF_B0_G = 800.0
+DC_SCALE_OK_RATIO = (0.75, 1.25)
 
 
 class Bdot2DRunSpec(NamedTuple):
@@ -668,8 +675,18 @@ def analyze_dc_bias_steps(
     bsgn = float(b_sign_z)
     pol_i_on = bool(np.isfinite(on["I_int"]) and (on["I_int"] < 0.0))
     pol_i_off = bool(np.isfinite(off["I_int"]) and (off["I_int"] > 0.0))
-    pol_bz_on = bool(np.isfinite(on["dBz_core"]) and (bsgn * on["dBz_core"] > 0.0))
-    pol_bz_off = bool(np.isfinite(off["dBz_core"]) and (bsgn * off["dBz_core"] < 0.0))
+    dbz_diff_on = float(on["dBz_core"] - on["dBz_wall"])
+    dbz_diff_off = float(off["dBz_core"] - off["dBz_wall"])
+    pol_bz_loc_on = bool(
+        np.isfinite(dbz_diff_on) and (bsgn * dbz_diff_on > 0.0)
+        and (abs(dbz_diff_on) > 0.25 * max(abs(float(on["dBz_wall"])), 1e-12))
+    )
+    pol_bz_loc_off = bool(
+        np.isfinite(dbz_diff_off) and (bsgn * dbz_diff_off < 0.0)
+        and (abs(dbz_diff_off) > 0.25 * max(abs(float(off["dBz_wall"])), 1e-12))
+    )
+    pol_bz_on = pol_bz_loc_on
+    pol_bz_off = pol_bz_loc_off
     pol_ok = bool(pol_i_on and pol_i_off and pol_bz_on and pol_bz_off)
     pol_bz_sens_ok = bool(
         n_sens > 0
@@ -711,8 +728,12 @@ def analyze_dc_bias_steps(
         "dBz_core_off": off["dBz_core"],
         "dBz_wall_on": on["dBz_wall"],
         "dBz_wall_off": off["dBz_wall"],
+        "dBz_core_minus_wall_on": dbz_diff_on,
+        "dBz_core_minus_wall_off": dbz_diff_off,
         "polarity_i_on_ok": pol_i_on,
         "polarity_i_off_ok": pol_i_off,
+        "polarity_dbz_localized_on_ok": pol_bz_loc_on,
+        "polarity_dbz_localized_off_ok": pol_bz_loc_off,
         "polarity_dbz_on_ok": pol_bz_on,
         "polarity_dbz_off_ok": pol_bz_off,
         "polarity_consistent": pol_ok,
@@ -879,6 +900,31 @@ def analyze_run_dc_bias_steps(
     )
     res["n_shots_per_pos"] = int(pos_b.nshot)
     res["n_pos"] = int(pos_b.npos)
+    # Absolute-scale cross-check of the turn-on step against the field-matched disc shunts.
+    # Per footprint as well as in total: one total ratio cannot tell a gain error from current
+    # that spreads between footprints or footprints centred off the column. On Run 26 the three
+    # ratios are 0.37, 0.44, 1.8 (total 0.51), so the mismatch is not a single scale factor.
+    discs = ("2in", "4in", "6in")
+    shunt = dict.fromkeys(discs, np.nan)
+    stab_p = os.path.join(data_dir, "stability_linear_jun2026.npz")
+    field_matched = run_num in BDOT_2D_RUN_MAP and BDOT_2D_RUN_MAP[run_num].b0_g == DC_SHUNT_REF_B0_G
+    if field_matched and os.path.isfile(stab_p):
+        with np.load(stab_p, allow_pickle=True) as st:
+            keys_s = {d: f"biased__{DC_SHUNT_REF_RUN}__I_{d}_delta" for d in discs}
+            if all(k in st.files for k in keys_s.values()):
+                shunt = {d: float(st[k]) for d, k in keys_s.items()}
+
+    def _over_shunt(i_bdot, i_shunt):
+        return abs(float(i_bdot)) / i_shunt if (np.isfinite(i_bdot) and i_shunt > 0.0) else np.nan
+
+    shunt_tot = float(sum(shunt.values()))
+    bdot_ratio = _over_shunt(res["I_int_on"], shunt_tot)
+    res["shunt_ref_run"] = DC_SHUNT_REF_RUN
+    res["shunt_ref_I_tot_a"] = shunt_tot
+    res["bdot_over_shunt_ratio"] = bdot_ratio
+    for d in discs:
+        res[f"bdot_over_shunt_{d}_ratio"] = _over_shunt(res[f"I_{d}_on"], shunt[d])
+    res["abs_scale_validated"] = bool(DC_SCALE_OK_RATIO[0] <= bdot_ratio <= DC_SCALE_OK_RATIO[1])
     return res
 
 
@@ -1324,6 +1370,30 @@ def print_summary(npz_path=None):
                     f"div/curl={float(d[dpfx+'div_curl_off']):.3f} (flip={float(d[dpfx+'div_curl_off_flipped']):.3f}) | "
                     f"dBz={float(d[dpfx+'dBz_core_off'])*b_scale:+.3f}/{float(d[dpfx+'dBz_wall_off'])*b_scale:+.3f} {b_unit} (core/wall)"
                 )
+                if (dpfx + "bdot_over_shunt_ratio") in d.files and np.isfinite(float(d[dpfx + "bdot_over_shunt_ratio"])):
+                    disc_keys = [dpfx + f"bdot_over_shunt_{dn}_ratio" for dn in ("2in", "4in", "6in")]
+                    per_disc = (
+                        " | per disc 2in/4in/6in = " + "/".join(f"{float(d[k]):.2f}" for k in disc_keys)
+                        if all(k in d.files for k in disc_keys) else ""
+                    )
+                    # A product saved before the field-match rule holds a cross-field ratio for 600 G runs.
+                    cross_b0 = (
+                        "" if float(d[f"{r}__b0_g"]) == DC_SHUNT_REF_B0_G
+                        else f" [shunt reference is {DC_SHUNT_REF_B0_G:.0f} G: not field-matched]"
+                    )
+                    print(
+                        f"        scale check: |I_int_on|/I_shunt(Run {DC_SHUNT_REF_RUN}) = "
+                        f"{float(d[dpfx+'bdot_over_shunt_ratio']):.2f} "
+                        f"(I_shunt={float(d[dpfx+'shunt_ref_I_tot_a']):.1f} A, "
+                        f"abs_scale_validated={bool(d[dpfx+'abs_scale_validated'])}){per_disc}{cross_b0}"
+                    )
+                if (dpfx + "polarity_dbz_localized_on_ok") in d.files and not (
+                    bool(d[dpfx + "polarity_dbz_localized_on_ok"]) and bool(d[dpfx + "polarity_dbz_localized_off_ok"])
+                ):
+                    print(
+                        "        NOTE: dBz_core ~ dBz_wall (uniform step, NOT localized core diamagnetism); "
+                        "I_int polarity checks still hold."
+                    )
                 if (dpfx + "sens_dur_ms") in d.files and d[dpfx + "sens_dur_ms"].size >= 2:
                     sd = d[dpfx + "sens_dur_ms"]
                     s_ion = d[dpfx + "sens_I_int_on"]

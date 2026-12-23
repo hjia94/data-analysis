@@ -150,6 +150,39 @@ class TestTurbulenceHelpers(unittest.TestCase):
         st_raw = harmonic_steepening(np.vstack(rows), fs, f0, gate_unlocked=False)
         self.assertTrue(np.isfinite(st_raw.biphase_deg))
 
+    def test_eich_manz_ratio_divides_energy_rate_by_two_gamma(self):
+        import os
+        import sys
+        jdir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
+        )
+        if jdir not in sys.path:
+            sys.path.insert(0, jdir)
+        import Jun2026_turbulence as jt
+
+        r_mids = np.array([2.0, 3.0, 4.0, 5.0])
+        mth = np.full(4, -0.4)
+        rs = np.full(4, 1e-3)
+        et = np.full(4, 1e-2)
+        te = np.full(4, 2.0)
+        ne = np.full(4, 1e12)
+        er = np.full(4, 1.0)
+        gamma_exp = 5000.0
+        res = jt._eich_manz_shear_transfer(
+            r_mids, mth, rs, rs, et, et, te, ne, er,
+            b0_g=800.0, gamma_exp_s=gamma_exp, gamma_cwm_s=1000.0,
+        )
+        self.assertAlmostEqual(
+            res["R_em_mach_f0_vs_exp"],
+            res["gamma_sh_mach_f0_s"] / (2.0 * gamma_exp),
+            places=12,
+        )
+        self.assertAlmostEqual(
+            res["R_em_exb_f0_vs_exp"],
+            res["gamma_sh_exb_f0_s"] / (2.0 * gamma_exp),
+            places=12,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

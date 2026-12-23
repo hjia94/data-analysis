@@ -533,28 +533,66 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
         r_cm, vExB_r, smooth_window=smooth_window, polyorder=smooth_poly, axis=0
     )
 
-    # Select reference pre-onset Mach bin matched to the paired IV run's ref_sweep_idx
-    # (or last finite bias-on bin if ref_sweep_idx is unavailable).
-    ref_swp = iv["ref_sweep_idx"]
-    hits = np.flatnonzero((swp_idx == ref_swp) & np.any(np.isfinite(vY), axis=0))
-    if hits.size > 0:
-        ref_bin = int(hits[0])
-    else:
-        fin_on = np.flatnonzero((t_ms >= 0.0) & np.any(np.isfinite(vY), axis=0))
-        ref_bin = int(fin_on[-1]) if fin_on.size > 0 else -1
-
-    # Load optional instability growth rate from onset_summary_jun2026.npz (Day-1 IV run).
+    # Load campaign instability growth rate (undisturbed P33 at r ~ 4 cm, 800 G) and
+    # per-run onset timing from onset_summary_jun2026.npz.
     gamma_instab = np.nan
+    gamma_state = "unmeasured"
+    gamma_lb = np.nan
+    gamma_lo = np.nan
+    gamma_hi = np.nan
     t_onset_ms = np.nan
     onset_path = onset_npz or os.path.join(data_dir, "onset_summary_jun2026.npz")
     onset_file = ""
     if os.path.isfile(onset_path):
+        import Jun2026_onset as jon
+
         onset_file = os.path.basename(onset_path)
         with np.load(onset_path) as od:
-            if f"{iv_run}__gamma_med_s" in od.files:
-                gamma_instab = float(od[f"{iv_run}__gamma_med_s"])
             if f"{iv_run}__t_onset_med_ms" in od.files:
                 t_onset_ms = float(od[f"{iv_run}__t_onset_med_ms"])
+        by_puff = jon.campaign_growth_by_puff(onset_path, b0_g=800.0)
+        pg = by_puff.get(float(iv["gas_puff_ms"]))
+        if pg is not None:
+            gamma_instab = float(pg.gamma_s)
+            gamma_state = str(pg.state)
+            gamma_lb = float(pg.lower_bound_s)
+            gamma_lo = float(pg.lo_s)
+            gamma_hi = float(pg.hi_s)
+
+    # Select reference pre-onset Mach bin matched to the paired IV run's ref_sweep_idx
+    # (or last finite bias-on bin if ref_sweep_idx is unavailable).
+    # If that bin extends before bias turn-on (e.g. Run 11 [-0.40, +0.60] ms) and the
+    # next bin is strictly bias-on with its midpoint before onset, advance to it.
+    t_iv = np.asarray(iv["t_mid_ms"], dtype=float)
+    def _bin_span(b_idx):
+        si = int(swp_idx[b_idx])
+        t_hi = float(t_iv[si]) if 0 <= si < t_iv.size else np.nan
+        t_lo = float(t_iv[si - 1]) if 0 < si <= t_iv.size else np.nan
+        return t_lo, t_hi
+
+    ref_swp = iv["ref_sweep_idx"]
+    hits = np.flatnonzero((swp_idx == ref_swp) & np.any(np.isfinite(vY), axis=0))
+    if hits.size > 0:
+        ref_bin = int(hits[0])
+        b_lo, b_hi = _bin_span(ref_bin)
+        if np.isfinite(b_lo) and b_lo < -0.05 and (ref_bin + 1) < t_ms.size:
+            nb_lo, nb_hi = _bin_span(ref_bin + 1)
+            has_next = bool(np.any(np.isfinite(vY[:, ref_bin + 1])))
+            pre_on = (not np.isfinite(t_onset_ms)) or (float(t_ms[ref_bin + 1]) < t_onset_ms)
+            if has_next and np.isfinite(nb_lo) and nb_lo >= -0.05 and pre_on:
+                ref_bin = ref_bin + 1
+    else:
+        fin_on = np.flatnonzero((t_ms >= 0.0) & np.any(np.isfinite(vY), axis=0))
+        ref_bin = int(fin_on[-1]) if fin_on.size > 0 else -1
+
+    if ref_bin >= 0:
+        ref_bin_t_start, ref_bin_t_stop = _bin_span(ref_bin)
+        if np.isfinite(ref_bin_t_start) and np.isfinite(ref_bin_t_stop) and ref_bin_t_stop > ref_bin_t_start:
+            ref_bin_prebias_frac = float(max(0.0, -ref_bin_t_start) / (ref_bin_t_stop - ref_bin_t_start))
+        else:
+            ref_bin_prebias_frac = np.nan
+    else:
+        ref_bin_t_start = ref_bin_t_stop = ref_bin_prebias_frac = np.nan
 
     out = {
         "mach_run": mach_run,
@@ -586,9 +624,16 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
         "gamma_E_ExB_s": shear_exb.gamma_E_s,
         "ref_bin_idx": ref_bin,
         "ref_bin_t_ms": float(t_ms[ref_bin]) if ref_bin >= 0 else np.nan,
+        "ref_bin_t_start_ms": ref_bin_t_start,
+        "ref_bin_t_stop_ms": ref_bin_t_stop,
+        "ref_bin_prebias_frac": ref_bin_prebias_frac,
         "ref_iv_swp_idx": int(swp_idx[ref_bin]) if ref_bin >= 0 else -1,
         "t_onset_iv_ms": t_onset_ms,
         "gamma_instab_s": gamma_instab,
+        "gamma_instab_state": gamma_state,
+        "gamma_instab_lower_bound_s": gamma_lb,
+        "gamma_instab_lo_s": gamma_lo,
+        "gamma_instab_hi_s": gamma_hi,
         **rescaled,
     }
 
@@ -639,6 +684,7 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
             "ref_gamma_E_ExB_ann_s": ge_exb_ann,
             "ref_gamma_E_ExB_wall_s": ge_exb_wall,
             "ref_ratio_gammaE_to_gamma": _ratio(ge_mach_ann, gamma_instab),
+            "ref_ratio_gammaE_to_gamma_upper": _ratio(ge_mach_ann, gamma_lb),
         })
     return out
 
@@ -704,9 +750,19 @@ def print_rescaled_summary(npz_path=None):
             ge_m = float(d[f"{r}__ref_gamma_E_mach_ann_s"]) * 1e-3
             ge_e = float(d[f"{r}__ref_gamma_E_ExB_ann_s"]) * 1e-3
             g_in = float(d[f"{r}__gamma_instab_s"]) * 1e-3
+            g_state = str(d[f"{r}__gamma_instab_state"]) if f"{r}__gamma_instab_state" in d.files else "unmeasured"
+            g_lb = float(d[f"{r}__gamma_instab_lower_bound_s"]) * 1e-3 if f"{r}__gamma_instab_lower_bound_s" in d.files else np.nan
             rat_g = float(d[f"{r}__ref_ratio_gammaE_to_gamma"])
-            gin_s = f"{g_in:6.2f}" if np.isfinite(g_in) else "   ---"
-            rg_s = f"{rat_g:6.1f}x" if np.isfinite(rat_g) else "    ---"
+            rat_up = float(d[f"{r}__ref_ratio_gammaE_to_gamma_upper"]) if f"{r}__ref_ratio_gammaE_to_gamma_upper" in d.files else np.nan
+            if g_state == "bound" and np.isfinite(g_lb):
+                gin_s = f">{g_lb:5.1f}"
+                rg_s = f"<{rat_up:5.1f}x" if np.isfinite(rat_up) else "    ---"
+            elif g_state == "none":
+                gin_s = "  none"
+                rg_s = "    ---"
+            else:
+                gin_s = f"{g_in:6.2f}" if np.isfinite(g_in) else "   ---"
+                rg_s = f"{rat_g:6.1f}x" if np.isfinite(rat_g) else "    ---"
             print(
                 f"{r:>4} {str(d[f'{r}__iv_run']):>3} {float(d[f'{r}__gas_puff_ms']):4.0f}m "
                 f"{float(d[f'{r}__ref_bin_t_ms']):6.2f} "

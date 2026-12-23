@@ -95,6 +95,7 @@ DEFAULT_BDOT_CHANNEL_SIGNS = (-1, -1, +1)
 B_SIGN_Z = +1
 DISPERSION_R_CM = 3.0            # inner-wall evaluation radius [cm]
 DISPERSION_R_HALF_CM = 1.0       # matched radial half-width [r_cm - 1, r_cm + 1] cm
+DISPERSION_PROFILE_R_CM = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
 DEFAULT_M = -1                   # verified physical azimuthal mode number (CW)
 
 BIASSCOPE_OFFSET_MS = 12.0       # t_biasscope - t_machscope at same instant
@@ -565,7 +566,9 @@ def build_dispersion_table(data_dir=DATA_DIR, *, r_cm=DISPERSION_R_CM,
       signed lab-frame ``v_theta`` using the unified :mod:`data_analysis.plasma.mach`
       lab-axis sign convention (``FLOW_SIGN_PLUS_FACING_AXIS = -1``).
     """
-    onset = jon.load_onset_table(os.path.join(data_dir, jon.OUT_NAME))
+    onset_path = os.path.join(data_dir, jon.OUT_NAME)
+    onset = jon.load_onset_table(onset_path)
+    by_puff = jon.campaign_growth_by_puff(onset_path, b0_g=800.0)
     prof_p = os.path.join(data_dir, jpr.OUT_NAME)
     mach_p = os.path.join(data_dir, jml.RESCALED_OUT_NAME)
     iv_to_mach = {v: k for k, v in jml.MACH_TO_IV.items()}
@@ -577,7 +580,9 @@ def build_dispersion_table(data_dir=DATA_DIR, *, r_cm=DISPERSION_R_CM,
             mr = iv_to_mach[ir]
             on = onset[ir]
             f_lab = float(on["f_peak_hz"])
-            gamma = float(on["gamma_med_s"])
+            pg = by_puff.get(float(spec.gas_puff_ms), on["growth"])
+            gamma = float(pg.gamma_s)
+            gamma_lb = float(pg.lower_bound_s)
             unstable = bool(np.isfinite(on["t_onset_med_ms"]))
             f_lab_eval = f_lab if unstable else np.nan
 
@@ -621,14 +626,45 @@ def build_dispersion_table(data_dir=DATA_DIR, *, r_cm=DISPERSION_R_CM,
                 dln_ne_dr_cm=dln_n, dln_te_dr_cm=dln_t,
                 k_par_m=k_par_m, mu=4.0, b_sign_z=b_sign_z,
             )
+            # Radial E x B Doppler profile across r = 1..6 cm (exposes non-rigid rotation & corotation radius)
+            r_prof = np.asarray(DISPERSION_PROFILE_R_CM, dtype=float)
+            f_dop_r = np.full_like(r_prof, np.nan)
+            for j_r, rv in enumerate(r_prof):
+                mb_r = np.isclose(r_iv, rv, atol=0.15)
+                if np.any(mb_r):
+                    er_r = float(np.nanmedian(pd[f"{ir}__er_r_v_cm"][mb_r, ref_swp])) * 100.0
+                    v_th_r = -int(np.sign(b_sign_z or 1)) * er_r / (float(spec.b0_g) * 1e-4)
+                    # f_doppler = m * v_theta / (2 * pi * r)
+                    f_dop_r[j_r] = float(m * v_th_r / (2.0 * np.pi * rv * 1e-2))
+            f_pl_r = (f_lab_eval - f_dop_r) if unstable else np.full_like(r_prof, np.nan)
+            f_pl_r2 = float(f_pl_r[1]) if (r_prof.size > 1 and np.isfinite(f_pl_r[1])) else np.nan
+            r_corot = np.nan
+            if unstable and np.isfinite(f_lab_eval):
+                diff_f = f_dop_r - f_lab_eval
+                for j_r in range(r_prof.size - 1):
+                    if np.isfinite(diff_f[j_r]) and np.isfinite(diff_f[j_r + 1]) and diff_f[j_r] * diff_f[j_r + 1] <= 0.0 and diff_f[j_r] != diff_f[j_r + 1]:
+                        frac = -diff_f[j_r] / (diff_f[j_r + 1] - diff_f[j_r])
+                        r_corot = float(r_prof[j_r] + frac * (r_prof[j_r + 1] - r_prof[j_r]))
+                        break
+
             rows[ir] = {
                 "gas_puff_ms": float(spec.gas_puff_ms),
                 "unstable": unstable,
                 "f_lab_hz": f_lab,
                 "gamma_s": gamma,
+                "gamma_state": str(pg.state),
+                "gamma_lower_bound_s": gamma_lb,
+                "gamma_lo_s": float(pg.lo_s),
+                "gamma_hi_s": float(pg.hi_s),
                 "gamma_over_omega": float(gamma / (2.0 * np.pi * f_lab)) if (unstable and np.isfinite(gamma) and f_lab > 0) else np.nan,
+                "gamma_over_omega_lower_bound": float(gamma_lb / (2.0 * np.pi * f_lab)) if (unstable and np.isfinite(gamma_lb) and f_lab > 0) else np.nan,
                 "f_doppler_exb_hz": d_exb["f_doppler_hz"],
                 "f_plasma_exb_hz": d_exb["f_plasma_hz"],
+                "f_plasma_exb_r2_hz": f_pl_r2,
+                "r_corotation_cm": r_corot,
+                "r_profile_cm": r_prof,
+                "f_doppler_exb_r_hz": f_dop_r,
+                "f_plasma_exb_r_hz": f_pl_r,
                 "f_doppler_mach_hz": d_mach["f_doppler_hz"],
                 "f_plasma_mach_hz": d_mach["f_plasma_hz"],
                 "f_star_n_hz": d_exb["f_star_n_hz"],
@@ -790,7 +826,7 @@ def print_summary(npz_path=None):
 
         print(f"\n=== 4. Plasma-Frame Dispersion (m = {DEFAULT_M}, r = {float(d['dispersion_r_cm']):.1f} cm, k_par = {float(d['k_par_ref_m']):.2f} /m) ===")
         print(
-            f"{'Run':>3} {'Puff':>5} {'f_lab':>6} {'f_dopE':>7} {'f_plE':>7} {'f_plM':>7} "
+            f"{'Run':>3} {'Puff':>5} {'f_lab':>6} {'f_dopE':>7} {'f_pl3':>7} {'f_pl2':>7} {'r_co':>5} {'f_plM':>7} "
             f"{'f*n':>6} {'f*T':>6} {'f*p':>6} {'k_rhos':>6} {'be/emi':>7} {'f_A[kHz]':>9} {'g/w':>6}"
         )
         for spec in jpr.PROFILE_RUNS:
@@ -798,17 +834,30 @@ def print_summary(npz_path=None):
             if f"disp__{r}__f_lab_hz" not in d.files:
                 continue
             gw = float(d[f"disp__{r}__gamma_over_omega"])
-            gw_s = f"{gw:6.2f}" if np.isfinite(gw) else "   ---"
+            gw_lb = (
+                float(d[f"disp__{r}__gamma_over_omega_lower_bound"])
+                if f"disp__{r}__gamma_over_omega_lower_bound" in d.files else np.nan
+            )
+            if np.isfinite(gw):
+                gw_s = f"{gw:6.2f}"
+            elif np.isfinite(gw_lb):
+                gw_s = f">{gw_lb:5.2f}"
+            else:
+                gw_s = "   ---"
             fl = float(d[f"disp__{r}__f_lab_hz"]) * 1e-3 if bool(d[f"disp__{r}__unstable"]) else np.nan
             fl_s = f"{fl:6.2f}" if np.isfinite(fl) else "  stbl"
             fpe = float(d[f"disp__{r}__f_plasma_exb_hz"]) * 1e-3
+            fp2 = float(d[f"disp__{r}__f_plasma_exb_r2_hz"]) * 1e-3 if f"disp__{r}__f_plasma_exb_r2_hz" in d.files else np.nan
+            rco = float(d[f"disp__{r}__r_corotation_cm"]) if f"disp__{r}__r_corotation_cm" in d.files else np.nan
             fpm = float(d[f"disp__{r}__f_plasma_mach_hz"]) * 1e-3
             fpe_s = f"{fpe:+7.2f}" if np.isfinite(fpe) else "    ---"
+            fp2_s = f"{fp2:+7.2f}" if np.isfinite(fp2) else "    ---"
+            rco_s = f"{rco:4.1f}c" if np.isfinite(rco) else "  ---"
             fpm_s = f"{fpm:+7.2f}" if np.isfinite(fpm) else "    ---"
             print(
                 f"{r:>3} {float(d[f'disp__{r}__gas_puff_ms']):4.0f}m {fl_s:>6} "
                 f"{float(d[f'disp__{r}__f_doppler_exb_hz'])*1e-3:+7.2f} "
-                f"{fpe_s:>7} "
+                f"{fpe_s:>7} {fp2_s:>7} {rco_s:>5} "
                 f"{fpm_s:>7} "
                 f"{float(d[f'disp__{r}__f_star_n_hz'])*1e-3:+6.2f} "
                 f"{float(d[f'disp__{r}__f_star_T_hz'])*1e-3:+6.2f} "

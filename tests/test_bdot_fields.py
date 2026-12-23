@@ -504,6 +504,46 @@ class TestBdotAndFields(unittest.TestCase):
         self.assertAlmostEqual(b_rms, b_true, delta=1e-11)
         self.assertGreater(b_naive, 1.3 * b_true)
 
+    def test_analyze_dc_bias_steps_rejects_uniform_dbz_offset(self):
+        import os
+        import sys
+        jdir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
+        )
+        if jdir not in sys.path:
+            sys.path.insert(0, jdir)
+        import Jun2026_bdot_2d as jb2
+
+        xs = np.linspace(-8.0, 8.0, 17)
+        ys = np.linspace(-8.0, 8.0, 17)
+        t_s = np.linspace(-0.5e-3, 6.6e-3, 711)
+        dt = float(t_s[1] - t_s[0])
+        XX, YY = np.meshgrid(xs, ys)
+        r_m = np.hypot(XX, YY) * 1e-2
+        # Build azimuthal dB_theta from a negative axial current (-20 A) on turn-on
+        on_pulse = np.exp(-((t_s - 0.05e-3) / 0.03e-3) ** 2)
+        off_pulse = -np.exp(-((t_s - 5.05e-3) / 0.03e-3) ** 2)
+        env_t = (on_pulse + off_pulse)
+        env_t /= (np.trapezoid(on_pulse, dx=dt))
+        fac = -2e-4 * np.exp(-(r_m / 0.03) ** 2)
+        bdot = np.zeros((3, ys.size, xs.size, t_s.size))
+        bdot[0] = (-YY * 1e-2 * fac)[..., None] * env_t
+        bdot[1] = (+XX * 1e-2 * fac)[..., None] * env_t
+        # Case A: spatially uniform dBz step (+0.25 G everywhere) -> localized check must FAIL
+        bdot[2] = 0.25e-4 * env_t[None, None, :]
+        res_u = jb2.analyze_dc_bias_steps(xs, ys, t_s, bdot, by_sign=+1, b_sign_z=+1)
+        self.assertTrue(res_u["polarity_i_on_ok"])
+        self.assertTrue(res_u["polarity_i_off_ok"])
+        self.assertFalse(res_u["polarity_dbz_localized_on_ok"])
+        self.assertFalse(res_u["polarity_dbz_localized_off_ok"])
+        self.assertFalse(res_u["polarity_consistent"])
+        # Case B: localized core diamagnetic step (+0.30 G in core, ~0 in wall) -> PASS
+        bdot[2] = (0.30e-4 * np.exp(-(r_m / 0.022) ** 2))[..., None] * env_t
+        res_l = jb2.analyze_dc_bias_steps(xs, ys, t_s, bdot, by_sign=+1, b_sign_z=+1)
+        self.assertTrue(res_l["polarity_dbz_localized_on_ok"])
+        self.assertTrue(res_l["polarity_dbz_localized_off_ok"])
+        self.assertTrue(res_l["polarity_consistent"])
+
 
 if __name__ == "__main__":
     unittest.main()

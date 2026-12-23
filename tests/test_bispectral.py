@@ -267,6 +267,36 @@ class TestBispectral(unittest.TestCase):
         self.assertLess(int(cnt_pos.sum()), int(cnt_sym.sum()))
         self.assertTrue(np.all(f3_pos >= 7 * df - 1e-6))
 
+    def test_lookup_triad_neighborhood_recovers_off_bin_coupling(self):
+        import os
+        import sys
+        jdir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
+        )
+        if jdir not in sys.path:
+            sys.path.insert(0, jdir)
+        import Jun2026_bicoherence as jbc
+
+        dt = 1e-5
+        df = 1.0 / (NSEG * dt)
+        n = 120
+        f0 = 10.0 * df
+        f_off = 9.0 * df  # 1 bin below 10*df
+        phi = self.rng.uniform(0, 2 * np.pi, n)
+        x = (
+            tone(f_off, phi, dt=dt)
+            + tone(2 * f_off, 2 * phi, a=0.5, dt=dt)
+            + tone(3 * f_off, 3 * phi, a=0.3, dt=dt)
+            + 0.05 * self.rng.standard_normal((n, NSEG))
+        )
+        res = bicoherence(x, dt, NSEG, f1_band=(6 * df, 24 * df), f2_band=(6 * df, 24 * df))
+        # The real triad sits at (18*df, 9*df). Look up one bin away in both axes, at (19*df, 10*df):
+        # the single bin misses it, the 3x3 neighbourhood contains it.
+        single = jbc._lookup_triad(res, 19 * df, 10 * df, 0.51 * df)[0]
+        nbr = jbc._lookup_triad_neighborhood(res, 19 * df, 10 * df, half_bins=1)
+        self.assertLess(single, 0.25)
+        self.assertGreater(nbr, 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()
