@@ -171,7 +171,9 @@ class TestLinearStabilitySolvers(unittest.TestCase):
         te = 1.2 + 3.0 * np.exp(-(r_cm / 3.5) ** 2)
         vp = 20.0 + 6.0 * np.exp(-(r_cm / 4.0) ** 2)
 
-        kh = solve_radial_cylindrical_modes(r_cm, ne, te, vp, model="pure_kh")
+        with self.assertWarns(UserWarning):
+            kh = solve_radial_cylindrical_modes(r_cm, ne, te, vp, model="pure_kh")
+        self.assertTrue(kh["kh_m1_theorem_trivial"])
         self.assertLessEqual(kh["gamma_s"], 1e-2)
 
         cwm_nosh = solve_radial_cylindrical_modes(
@@ -337,6 +339,37 @@ class TestLinearStabilitySolvers(unittest.TestCase):
         )
         self.assertLess(res_ins_cc["top"].f_hz, 0.0)
         self.assertGreater(res_ins_cc["top"].gamma_s, res_ins0["top"].gamma_s + 1e3)
+
+    def test_rigid_rotor_matches_rosenbluth_simon_growth(self):
+        # Rosenbluth-Simon (1965), cold ions, rigid rotor Om0, sheaths off, phi ~ r^|m|:
+        #   x^2 + 2*sgn(m)*Om0*x + |m|*Om0^2 = 0, x = omega - m*Om0  =>  gamma = |Om0|*sqrt(|m| - 1).
+        # The fastest |m|=1 mode is a radially structured one, bounded by |Om0|/2 (the rigid
+        # translation itself is neutral). Centrifugal drive without its Coriolis partner gives
+        # |Om0|*sqrt(|m|) instead: 1.00, 1.41, 1.73 for |m| = 1, 2, 3.
+        N = 64
+        B = 0.08
+        Om0 = 20000.0
+        r_cm = np.linspace(20.0 / N, 20.0, N)
+        r_m = r_cm * 1e-2
+        ne = 1e12 * np.exp(-(r_cm / 4.0) ** 2) + 1e3
+        te = np.full(N, 3.0)
+        vp = -0.5 * Om0 * B * (r_m ** 2)
+
+        def growth(m):
+            return solve_radial_cylindrical_modes(
+                r_cm, ne, te, vp, model="cwm_sheath", m=m, b0_g=800.0,
+                l_par_m=1e9, include_centrifugal=True, include_kh=True, include_exb_shear=True,
+            )["gamma_s"]
+
+        self.assertLess(growth(-1), 0.5 * Om0)
+        self.assertAlmostEqual(growth(-2) / Om0, 1.0, delta=0.01)
+        self.assertAlmostEqual(growth(-3) / Om0, np.sqrt(2.0), delta=0.01)
+        # Verify m=-1 pure KH emits theorem warning and marks trivial flag.
+        with self.assertWarns(UserWarning):
+            kh_m1 = solve_radial_cylindrical_modes(r_cm, ne, te, vp, model="pure_kh", m=-1)
+        self.assertTrue(kh_m1["kh_m1_theorem_trivial"])
+        kh_m2 = solve_radial_cylindrical_modes(r_cm, ne, te, vp, model="pure_kh", m=-2)
+        self.assertFalse(kh_m2["kh_m1_theorem_trivial"])
 
     def test_pedersen_closure_diagnostics_alfven_and_poulos_scaling(self):
         # 800 G He plasma: L_pen scales as sigma_par^(1/2) / nu_in^(1/2) ~ T_e^(3/4) / nu_in^(1/2)

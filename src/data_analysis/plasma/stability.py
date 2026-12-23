@@ -39,6 +39,7 @@ Implemented models:
 
 from __future__ import annotations
 
+import warnings
 from typing import NamedTuple
 
 import numpy as np
@@ -832,21 +833,29 @@ def solve_radial_cylindrical_modes(r_cm, ne_cm3, te_ev, vp_v, *,
     Supports:
     - ``model="pure_kh"``: 2-D incompressible cylindrical Rayleigh equation
       ``(w - m*Omega_E + i*nu_in) (-nabla_perp^2 phi) = (m/r) (dW_0/dr) phi``
-      with ``W_0 = (1/r) d/dr(r v_E0)``. Because ``dW_0/dr`` uses the third
-      radial derivative ``V_p'''(r)``, KH results are sensitive to profile
-      smoothing/fitting and cannot exclude shear layers narrower than the
-      probe scan spacing.
+      with ``W_0 = (1/r) d/dr(r v_E0)``. **Note (Rayleigh cylindrical theorem):**
+      for ``|m| = 1`` in 2-D incompressible flow, ``phi = r * (Omega_E - omega)``
+      solves the Rayleigh equation identically for every smooth profile, so no
+      growing mode can exist (``gamma = 0`` is a mathematical identity, not an
+      empirical test on ``V_p(r)``). Test ``|m| >= 2`` for pure KH, or include
+      density-gradient/compressibility coupling for ``|m| = 1``.
     - ``model="cwm_sheath"``: 3-field ``(n_hat, phi, T_hat)`` radial Conducting
       Wall Mode with exact non-uniform-density polarization operator
       ``-(1/(r n_0)) d/dr(r n_0 dphi/dr) + (m^2/r^2) phi``, radial ``E x B``
       shear ``Omega_E(r)``, optional Kelvin-Helmholtz vorticity-gradient term,
-      optional centrifugal stabilization ``omega_g(r)``, series column
-      resistivity, parallel thermal conduction ``(2/3) chi_par k_par^2``, and
-      ambipolar Bohm end-plate particle loss ``nu_sh * (n_hat + 0.5 * T_hat)``
-      in the continuity equation alongside the sheath current closure
-      ``nu_sh_eff * (phi / T_e - Lambda * T_hat)`` (floating-sheath ``J_0 = 0``
-      linearization for the current difference; finite DC bias current would
-      add a ``J_0 * (n_hat + 0.5 * T_hat)`` contribution to vorticity).
+      optional Rosenbluth-Simon (1965) centrifugal + Coriolis partner
+      (``omega_g(r)`` together with ``(m/r) W_0 (d ln n_0/dr) phi`` so rigid
+      ``m = +-1, k = 0`` translation remains neutral on a rigid-rotor Gaussian
+      column), series column resistivity, parallel thermal conduction
+      ``(2/3) chi_par k_par^2``, and ambipolar Bohm end-plate particle loss
+      ``nu_sh * (n_hat + 0.5 * T_hat)`` in the continuity equation alongside the
+      sheath current closure ``nu_sh_eff * (phi / T_e - Lambda * T_hat)``.
+      **Numerical caution:** inviscid radial ``E x B`` shear
+      (``include_exb_shear=True``) introduces a Case-van Kampen continuum /
+      critical layer (``omega = m * Omega_E(r)``) whose discrete eigenvalues
+      scale with grid spacing ``dr`` unless regularized by perpendicular
+      viscosity; always check grid convergence before quoting sheared growth
+      rates.
 
     Returns a dict with ``f_lab_hz``, ``f_plasma_at_peak_hz``, ``gamma_s``,
     ``r_peak_cm``, ``omega_rad_s``, ``phi_r``, and ``r_cm``.
@@ -917,6 +926,15 @@ def solve_radial_cylindrical_modes(r_cm, ne_cm3, te_ev, vp_v, *,
             L_n[i, i + 1] = -1.0 / (dr ** 2) - c_n / (2.0 * dr)
 
     if model == "pure_kh":
+        kh_m1_trivial = bool(abs(m_int) == 1)
+        if kh_m1_trivial:
+            warnings.warn(
+                "model='pure_kh' with |m|=1 is identically neutral by Rayleigh's "
+                "cylindrical theorem (phi = r*(Omega - omega) solves the equation "
+                "for every profile); gamma=0 is not an empirical KH test.",
+                UserWarning,
+                stacklevel=2,
+            )
         D_mOm = np.diag(m_int * Omega_E)
         Bm = L_perp.astype(complex)
         Am = D_mOm @ L_perp - 1j * float(nu_in_s) * L_perp + np.diag((m_int / r) * dW0_dr)
@@ -936,6 +954,7 @@ def solve_radial_cylindrical_modes(r_cm, ne_cm3, te_ev, vp_v, *,
             "r_peak_cm": float(r[ipk] * 1e2),
             "phi_r": phi_r,
             "r_cm": np.asarray(r_cm, dtype=float),
+            "kh_m1_theorem_trivial": kh_m1_trivial,
         }
 
     # model == "cwm_sheath"
@@ -953,12 +972,14 @@ def solve_radial_cylindrical_modes(r_cm, ne_cm3, te_ev, vp_v, *,
 
     if include_exb_shear:
         Om_eff = Omega_E
+        W_0_eff = W_0
     else:
         band = (r >= 0.02) & (r <= 0.04)
         Om_ref = float(np.median(Omega_E[band])) if np.any(band) else float(np.median(Omega_E))
         Om_eff = np.full(Nr, Om_ref, dtype=float)
+        W_0_eff = 2.0 * Om_eff
 
-    w_g = (-sgn * m_int * (Omega_E ** 2) / oci) if include_centrifugal else np.zeros(Nr, dtype=float)
+    w_g = (-sgn * m_int * (Om_eff ** 2) / oci) if include_centrifugal else np.zeros(Nr, dtype=float)
 
     D_mOm = np.diag(m_int * Om_eff)
     I = np.eye(Nr, dtype=complex)
@@ -984,6 +1005,7 @@ def solve_radial_cylindrical_modes(r_cm, ne_cm3, te_ev, vp_v, *,
         D_mOm @ L_n
         - 1j * float(nu_in_s) * L_n
         + (np.diag((m_int / r) * dW0_dr) if (include_kh and include_exb_shear) else 0.0)
+        + (np.diag((m_int / r) * W_0_eff * dln_n) if include_centrifugal else 0.0)
         - 1j * np.diag(coeff_sh * phi_scale / te)
     )
     Am[s1, s2] = +1j * np.diag(coeff_sh * float(sheath_lambda))
