@@ -81,7 +81,7 @@ PUFF_PAIRS = (
     ("14", "05", 45.0),
 )
 
-DEFAULT_FAST_BIN_MS = 0.005       # 5 us bins resolve 13-37 us Alfven unwinding
+DEFAULT_FAST_BIN_MS = 0.005       # 5 us bins resolve the 13-37 us turn-off transient
 DEFAULT_SLOW_BIN_MS = 0.05        # 50 us bins resolve 0.5-1.8 ms slow tail
 DEFAULT_FAST_FIT_MS = (5.012, 5.085)  # past 5.006 ms pulser switching glitch, before ~5.093 ms echo
 DEFAULT_X_CENTER_CM = 1.0         # Day-2 P33 Mach line rotation center
@@ -133,15 +133,16 @@ def extract_biasscope_turnoff(data_dir=DATA_DIR, runs=None, max_shots=20,
             hi = float(np.mean(s[:20]))
             lo = float(np.mean(s[-20:]))
             norm = (s - lo) / (hi - lo)
-            i90 = np.flatnonzero(norm >= 0.9)
-            i50 = np.flatnonzero(norm >= 0.5)
-            i10 = np.flatnonzero(norm >= 0.1)
-            t90 = float(t_rel_ms[i90[-1]]) if i90.size else np.nan
-            t50 = float(t_rel_ms[i50[-1]]) if i50.size else np.nan
-            t10 = float(t_rel_ms[i10[-1]]) if i10.size else np.nan
-            f0 = float(norm[int(np.argmin(np.abs(t_rel_ms - float(fast_fit_start_ms))))])
-            f5 = float(norm[int(np.argmin(np.abs(t_rel_ms - (float(fast_fit_start_ms) + 0.005))))])
-            return t50, (t10 - t90) * 1e3, f0, f5
+
+            def _last_t(level):
+                idx = np.flatnonzero(norm >= level)
+                return float(t_rel_ms[idx[-1]]) if idx.size else np.nan
+
+            def _frac_at(t_ms):
+                return float(norm[int(np.argmin(np.abs(t_rel_ms - t_ms)))])
+
+            t_fit = float(fast_fit_start_ms)
+            return _last_t(0.5), (_last_t(0.1) - _last_t(0.9)) * 1e3, _frac_at(t_fit), _frac_at(t_fit + 0.005)
 
         vt50, vfall, vf0, vf5 = _settle(v2)
         it50, ifall, if0, _ = _settle(i2 * jst.BIASSCOPE_SHUNT_A_PER_V)
@@ -224,13 +225,13 @@ def analyze_spindown_runs(data_dir=DATA_DIR, *, cal_npz=None,
         m_on = float(np.nanmean(mf[(tf >= 4.91) & (tf <= 4.995)]))
         m_end = float(np.nanmean(ms[(ts >= 7.20) & (ts <= 7.90)]))
 
-        # 1) Fast Alfven unwinding over [5.012, 5.085] ms
+        # 1) Fast turn-off transient over [5.012, 5.085] ms (drive still settling: see module docstring)
         fit_f = fit_exponential_relaxation(
             tf, mf, t_start=fast_fit_ms[0], t_end=fast_fit_ms[1],
             tau_bounds=(0.003, 0.5), offset_init=m_end,
         )
 
-        # Check for Alfven bounce dip in [5.080, 5.115] ms relative to [5.050, 5.075] ms
+        # Check for a dip in [5.080, 5.115] ms relative to [5.050, 5.075] ms (where an Alfven bounce would return)
         m_pre_dip = float(np.nanmax(mf[(tf >= 5.050) & (tf <= 5.075)]))
         m_dip = float(np.nanmin(mf[(tf >= 5.080) & (tf <= 5.115)]))
         echo_dip_amp = max(m_pre_dip - m_dip, 0.0) if (np.isfinite(m_pre_dip) and np.isfinite(m_dip)) else 0.0
@@ -331,6 +332,9 @@ def analyze_pedersen_and_damping(spindown_runs, data_dir=DATA_DIR, *,
     stab_path = stability_npz or os.path.join(data_dir, jst.OUT_NAME)
     r_g = jst.DEFAULT_R_GRID_CM
     kp = float(np.hypot(-1.0 / 0.03, np.pi / (jst.DEFAULT_WALL_WIDTH_CM * 1e-2)))
+    # Area fraction of the 4" annulus inside r_wall: the current crossing r_wall is I_2in plus this share of I_4in.
+    r2_m, r4_m = jst.DISC_RADII_M["2in"], jst.DISC_RADII_M["4in"]
+    frac_4in = float(np.clip((float(r_wall_m) ** 2 - r2_m ** 2) / (r4_m ** 2 - r2_m ** 2), 0.0, 1.0))
     out = {}
 
     with np.load(prof_path, allow_pickle=True) as pf, np.load(stab_path, allow_pickle=True) as stn:
@@ -350,8 +354,6 @@ def analyze_pedersen_and_damping(spindown_runs, data_dir=DATA_DIR, *,
                 f"biased__{riv}__I_2in_delta" in stn.files
                 and f"biased__{riv}__I_4in_delta" in stn.files
             )
-            r2_m, r4_m = 0.0254, 0.0508
-            frac_4in = float(np.clip((float(r_wall_m) ** 2 - r2_m ** 2) / (r4_m ** 2 - r2_m ** 2), 0.0, 1.0))
             if has_bias:
                 i2_d = float(stn[f"biased__{riv}__I_2in_delta"])
                 i4_d = float(stn[f"biased__{riv}__I_4in_delta"])

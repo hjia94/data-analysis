@@ -134,6 +134,21 @@ def _lookup_triad_neighborhood(res, f1_hz, f2_hz, half_bins=1):
     return float(np.max(fin)) if fin.size else np.nan
 
 
+def _harmonic_triad_fields(res, res_shuf, triads_hz, tol_hz):
+    """Bicoherence at the harmonic triads, data and shuffled -> ``{b2_h<n>[_shuf][_max3x3], biphase_h<n>_deg}``.
+
+    ``triads_hz`` = ``{n: (f1_hz, f2_hz)}``. ``max3x3`` is the largest value within one bin: the
+    triad of a mode between FFT bins lands off the exact bin, where the exact-bin value collapses.
+    """
+    out = {}
+    for n, (f1_hz, f2_hz) in triads_hz.items():
+        out[f"b2_h{n}"], out[f"biphase_h{n}_deg"] = _lookup_triad(res, f1_hz, f2_hz, tol_hz)
+        out[f"b2_h{n}_shuf"], _ = _lookup_triad(res_shuf, f1_hz, f2_hz, tol_hz)
+        out[f"b2_h{n}_max3x3"] = _lookup_triad_neighborhood(res, f1_hz, f2_hz)
+        out[f"b2_h{n}_shuf_max3x3"] = _lookup_triad_neighborhood(res_shuf, f1_hz, f2_hz)
+    return out
+
+
 def _lookup_1d(freq, vals, target_hz, tol_hz):
     i = int(np.argmin(np.abs(freq - target_hz)))
     if abs(freq[i] - target_hz) > tol_hz:
@@ -235,14 +250,8 @@ def analyze_bicoherence_stack(t_s, stack, *, f0_hz=None, nperseg=NPERSEG,
         res_shuf, symmetric=True, positive_only=True,
     )
 
-    b2_h2, biphase_h2 = _lookup_triad(res, k2_a * df_hz, k2_b * df_hz, tol_hz)
-    b2_h2_shuf, _ = _lookup_triad(res_shuf, k2_a * df_hz, k2_b * df_hz, tol_hz)
-    b2_h3, biphase_h3 = _lookup_triad(res, k3_a * df_hz, k3_b * df_hz, tol_hz)
-    b2_h3_shuf, _ = _lookup_triad(res_shuf, k3_a * df_hz, k3_b * df_hz, tol_hz)
-    b2_h2_max3x3 = _lookup_triad_neighborhood(res, k2_a * df_hz, k2_b * df_hz, half_bins=1)
-    b2_h2_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k2_a * df_hz, k2_b * df_hz, half_bins=1)
-    b2_h3_max3x3 = _lookup_triad_neighborhood(res, k3_a * df_hz, k3_b * df_hz, half_bins=1)
-    b2_h3_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k3_a * df_hz, k3_b * df_hz, half_bins=1)
+    triad_fields = _harmonic_triad_fields(
+        res, res_shuf, {2: (k2_a * df_hz, k2_b * df_hz), 3: (k3_a * df_hz, k3_b * df_hz)}, tol_hz)
 
     pk_b2, pk_f1, pk_f2, pk_f3, pk_shuf = _peak_triad(
         res, res_shuf, symmetric=True, positive_only=True,
@@ -282,16 +291,7 @@ def analyze_bicoherence_stack(t_s, stack, *, f0_hz=None, nperseg=NPERSEG,
         "pc_R_h1": _lookup_1d(pc.freq, pc.consistency, k1 * df_hz, tol_hz),
         "pc_R_h2": _lookup_1d(pc.freq, pc.consistency, k2_sum * df_hz, tol_hz),
         "pc_R_h3": _lookup_1d(pc.freq, pc.consistency, k3_sum * df_hz, tol_hz),
-        "b2_h2": b2_h2,
-        "b2_h2_shuf": b2_h2_shuf,
-        "b2_h2_max3x3": b2_h2_max3x3,
-        "b2_h2_shuf_max3x3": b2_h2_shuf_max3x3,
-        "biphase_h2_deg": biphase_h2,
-        "b2_h3": b2_h3,
-        "b2_h3_shuf": b2_h3_shuf,
-        "b2_h3_max3x3": b2_h3_max3x3,
-        "b2_h3_shuf_max3x3": b2_h3_shuf_max3x3,
-        "biphase_h3_deg": biphase_h3,
+        **triad_fields,
         "b2_peak": pk_b2,
         "b2_peak_f1_hz": pk_f1,
         "b2_peak_f2_hz": pk_f2,
@@ -329,28 +329,12 @@ def analyze_cross_bicoherence_stacks(t_s, stack_x, stack_y, stack_z, *, f0_hz,
         f1_band=f1_band_hz, f2_band=f2_band_hz, window=window, detrend=detrend,
         p=p, rng=surrogate_rng,
     )
-    b2_h2, biphase_h2 = _lookup_triad(res, k2_a * df_hz, k2_b * df_hz, tol_hz)
-    b2_h2_shuf, _ = _lookup_triad(res_shuf, k2_a * df_hz, k2_b * df_hz, tol_hz)
-    b2_h3, biphase_h3 = _lookup_triad(res, k3_a * df_hz, k3_b * df_hz, tol_hz)
-    b2_h3_shuf, _ = _lookup_triad(res_shuf, k3_a * df_hz, k3_b * df_hz, tol_hz)
-    b2_h2_max3x3 = _lookup_triad_neighborhood(res, k2_a * df_hz, k2_b * df_hz, half_bins=1)
-    b2_h2_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k2_a * df_hz, k2_b * df_hz, half_bins=1)
-    b2_h3_max3x3 = _lookup_triad_neighborhood(res, k3_a * df_hz, k3_b * df_hz, half_bins=1)
-    b2_h3_shuf_max3x3 = _lookup_triad_neighborhood(res_shuf, k3_a * df_hz, k3_b * df_hz, half_bins=1)
     pk_b2, pk_f1, pk_f2, pk_f3, pk_shuf = _peak_triad(res, res_shuf, symmetric=False)
     return {
         "n_avg": int(res.n_avg),
         "threshold": float(res.threshold),
-        "b2_h2": b2_h2,
-        "b2_h2_shuf": b2_h2_shuf,
-        "b2_h2_max3x3": b2_h2_max3x3,
-        "b2_h2_shuf_max3x3": b2_h2_shuf_max3x3,
-        "biphase_h2_deg": biphase_h2,
-        "b2_h3": b2_h3,
-        "b2_h3_shuf": b2_h3_shuf,
-        "b2_h3_max3x3": b2_h3_max3x3,
-        "b2_h3_shuf_max3x3": b2_h3_shuf_max3x3,
-        "biphase_h3_deg": biphase_h3,
+        **_harmonic_triad_fields(
+            res, res_shuf, {2: (k2_a * df_hz, k2_b * df_hz), 3: (k3_a * df_hz, k3_b * df_hz)}, tol_hz),
         "b2_peak": pk_b2,
         "b2_peak_f1_hz": pk_f1,
         "b2_peak_f2_hz": pk_f2,

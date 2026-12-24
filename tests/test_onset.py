@@ -1,7 +1,5 @@
 """Unit tests for data_analysis.signal onset, exponential growth, and frequency helpers."""
 
-import os
-import sys
 import unittest
 
 import numpy as np
@@ -17,11 +15,7 @@ from data_analysis.signal import (
     sliding_detrended_rms,
 )
 
-_JUN2026_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
-)
-if _JUN2026_DIR not in sys.path:
-    sys.path.insert(0, _JUN2026_DIR)
+import jun2026_path  # noqa: F401  (puts the campaign scripts on sys.path)
 import Jun2026_onset as jon
 
 F0_HZ = 4000.0

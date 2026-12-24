@@ -68,8 +68,6 @@ from data_analysis.utils import (
     prepare_incremental_npz,
 )
 
-import Jun2026_IV as jiv
-
 # --- Campaign defaults ------------------------------------------------------
 DATA_DIR = r"D:\data\LAPD\jun2026-jia"
 OUT_NAME = "onset_summary_jun2026.npz"
@@ -213,6 +211,11 @@ class PooledGrowth(NamedTuple):
         """The mode appears in some runs only."""
         return 0 < self.n_detected < self.n_runs
 
+    def npz_fields(self, stem):
+        """The value with what it takes to read it -> ``{<stem>_s, <stem>_state, <stem>_lower_bound_s, <stem>_lo_s, <stem>_hi_s}``."""
+        return {f"{stem}_s": self.gamma_s, f"{stem}_state": self.state,
+                f"{stem}_lower_bound_s": self.lower_bound_s, f"{stem}_lo_s": self.lo_s, f"{stem}_hi_s": self.hi_s}
+
 
 def pool_growth(fits):
     """Pool :class:`RunGrowth` records, one vote per run -> :class:`PooledGrowth`."""
@@ -258,45 +261,57 @@ def _select_shots(all_shots, max_shots):
     return shots[np.unique(idx)]
 
 
-def _read_downsampled_window(ifn, scope, chan, tmin_ms=TMIN_MS, tmax_ms=TMAX_MS,
-                             target_dt_s=TARGET_DT_S, max_shots=DEFAULT_MAX_SHOTS, shots=None):
-    """Read clipped, block-mean-downsampled shots -> ``(t_ds_s, stack_ds, shot_nums, puff_ms)``.
+def _read_downsampled_windows(ifn, scope, chan, windows_ms, target_dt_s=TARGET_DT_S,
+                              max_shots=DEFAULT_MAX_SHOTS, shots=None):
+    """Read block-mean-downsampled shots over several time windows -> ``([(t_ds_s, stack_ds), ...], shot_nums, puff_ms)``.
 
-    ``shots`` (shot numbers) replaces the evenly spaced ``max_shots`` subset; a
-    shot the scope never wrote comes back as a NaN row.
+    One pass over the raw records serves every window: decompressing a full record
+    per shot is the cost, and the Day-1 records are 2.5M samples. ``shots`` (shot
+    numbers) replaces the evenly spaced ``max_shots`` subset; a shot the scope never
+    wrote comes back as a NaN row.
     """
     run = open_lapd(ifn)
     tarr = run.time_array(scope_name=scope)
-    i0, i1 = clip_time_window(tarr, tmin_ms, tmax_ms)
-    t_clip = tarr[i0:i1]
-    dt_raw = float(t_clip[1] - t_clip[0])
-    q = max(1, int(round(target_dt_s / dt_raw)))
-    nblk = t_clip.size // q
-    if nblk < 10:
-        raise ValueError(f"{ifn}: clipped window too short after block-mean (q={q}, nblk={nblk})")
-    t_ds = t_clip[:nblk * q].reshape(nblk, q).mean(axis=1)
+    plans = []      # (first raw sample, blocks, raw samples per block, block-mean times) per window
+    for tmin_ms, tmax_ms in windows_ms:
+        i0, i1 = clip_time_window(tarr, tmin_ms, tmax_ms)
+        t_clip = tarr[i0:i1]
+        q = max(1, int(round(target_dt_s / float(t_clip[1] - t_clip[0]))))
+        nblk = t_clip.size // q
+        if nblk < 10:
+            raise ValueError(f"{ifn}: clipped window too short after block-mean (q={q}, nblk={nblk})")
+        plans.append((i0, nblk, q, t_clip[:nblk * q].reshape(nblk, q).mean(axis=1)))
 
     selected = (_select_shots(run.shots(scope_name=scope), max_shots) if shots is None
                 else np.asarray(shots, dtype=int))
 
-    chunks = []
+    chunks = [[] for _ in plans]
     kept_shots = []
     for start in range(0, selected.size, CHUNK_SHOTS):
         sub = selected[start:start + CHUNK_SHOTS]
         stack, _ = run.channel(chan, scope_name=scope, shots=sub.tolist())
         if stack is None or stack.size == 0:
             continue
-        clipped = np.asarray(stack[:, i0:i0 + nblk * q], dtype=float)
-        ds = clipped.reshape(clipped.shape[0], nblk, q).mean(axis=2)
-        chunks.append(ds)
-        kept_shots.append(sub[:ds.shape[0]])
+        for out, (i0, nblk, q, _) in zip(chunks, plans):
+            clipped = np.asarray(stack[:, i0:i0 + nblk * q], dtype=float)
+            out.append(clipped.reshape(clipped.shape[0], nblk, q).mean(axis=2))
+        kept_shots.append(sub[:stack.shape[0]])
 
-    if not chunks:
+    if not kept_shots:
         raise ValueError(f"{ifn}: could not read any shots for {scope}/{chan}")
 
     puff = parse_gas_puff(run.description().raw)
     puff_ms = float(puff[1]) if puff is not None else np.nan
-    return t_ds, np.vstack(chunks), np.concatenate(kept_shots), puff_ms
+    windows = [(plan[3], np.vstack(out)) for plan, out in zip(plans, chunks)]
+    return windows, np.concatenate(kept_shots), puff_ms
+
+
+def _read_downsampled_window(ifn, scope, chan, tmin_ms=TMIN_MS, tmax_ms=TMAX_MS,
+                             target_dt_s=TARGET_DT_S, max_shots=DEFAULT_MAX_SHOTS, shots=None):
+    """One-window :func:`_read_downsampled_windows` -> ``(t_ds_s, stack_ds, shot_nums, puff_ms)``."""
+    [(t_ds, stack_ds)], shot_nums, puff_ms = _read_downsampled_windows(
+        ifn, scope, chan, ((tmin_ms, tmax_ms),), target_dt_s=target_dt_s, max_shots=max_shots, shots=shots)
+    return t_ds, stack_ds, shot_nums, puff_ms
 
 
 def analyze_envelope_stack(t_s, stack, *, win_s=WIN_S, step_s=STEP_S,
@@ -381,6 +396,8 @@ def analyze_envelope_stack(t_s, stack, *, win_s=WIN_S, step_s=STEP_S,
 
 def _scan_shots(ifn, motion_group):
     """Scanning P33's shaft-clear shots near the axis -> ``(shot_nums, pos_index per shot, r_cm per position)``."""
+    import Jun2026_IV as jiv    # here, not at module top: it pulls in matplotlib.pyplot for every importer of this module
+
     pos = jiv.read_lp_positions(ifn, motion_group_name=motion_group)
     xy = pos.pos_array[::pos.nshot]     # position-major rows: one per position
     r = np.hypot(xy["x"], xy["y"])
@@ -390,8 +407,12 @@ def _scan_shots(ifn, motion_group):
     return np.concatenate(shots), np.repeat(near, [len(s) for s in shots]), r
 
 
-def analyze_growth(run_num, f0_hz, data_dir=DATA_DIR, max_shots=DEFAULT_MAX_SHOTS):
-    """Fit one run's :data:`GROWTH_CHANS` tips -> npz-ready dict (``growth_<RunGrowth field>`` + ``gamma_med_s``)."""
+def analyze_growth(run_num, f0_hz, data_dir=DATA_DIR, max_shots=DEFAULT_MAX_SHOTS, preread=None):
+    """Fit one run's :data:`GROWTH_CHANS` tips -> npz-ready dict (``growth_<RunGrowth field>`` + ``gamma_med_s``).
+
+    ``preread`` = ``{(scope, chan): (t_s, stack, shot_nums)}`` over ``GROWTH_T_READ_MS`` for the
+    default ``max_shots`` subset; used for a parked probe only, since a scan reads its own shots.
+    """
     if run_num not in GROWTH_CHANS:
         return {"gamma_med_s": np.nan}
     scope, chans = GROWTH_CHANS[run_num]
@@ -403,8 +424,11 @@ def analyze_growth(run_num, f0_hz, data_dir=DATA_DIR, max_shots=DEFAULT_MAX_SHOT
         pos_of_shot = dict(zip(shots.tolist(), shot_pos.tolist()))
     per_chan, pos, shot_of, chan_of, late = [], [], [], [], []
     for chan in chans:
-        t_s, stack, kept, _ = _read_downsampled_window(
-            ifn, scope, chan, *GROWTH_T_READ_MS, max_shots=max_shots, shots=shots)
+        if shots is None and preread and (scope, chan) in preread:
+            t_s, stack, kept = preread[(scope, chan)]
+        else:
+            t_s, stack, kept, _ = _read_downsampled_window(
+                ifn, scope, chan, *GROWTH_T_READ_MS, max_shots=max_shots, shots=shots)
         good = finite_row_mask(stack)
         stack, kept = stack[good], kept[good]
         dt_s = float(t_s[1] - t_s[0])
@@ -464,10 +488,9 @@ def _stored_growth(npz, run_num):
 def campaign_growth_by_puff(npz_path=None, b0_g=800.0):
     """Undisturbed P33 growth rate (r ~ 4 cm), pooled over every run at one field -> ``{puff_ms: PooledGrowth}``, ascending puff."""
     by_puff = {}
-    with np.load(npz_path or os.path.join(DATA_DIR, OUT_NAME)) as d:
-        for r in sorted(k.split("__", 1)[0] for k in d.files if k.endswith("__growth_gamma_s")):
-            if float(d[f"{r}__b0_g"]) == b0_g:
-                by_puff.setdefault(float(d[f"{r}__gas_puff_ms"]), []).append(_stored_growth(d, r))
+    for row in load_onset_table(npz_path).values():
+        if row["growth_fit"] and row["b0_g"] == b0_g:
+            by_puff.setdefault(row["gas_puff_ms"], []).append(row["growth_fit"])
     return {puff: pool_growth(drop_weak_parked(by_puff[puff])) for puff in sorted(by_puff)}
 
 
@@ -485,12 +508,18 @@ def onset_threshold_band(by_puff):
 def analyze_run(spec, data_dir=DATA_DIR, max_shots=DEFAULT_MAX_SHOTS):
     """Read one campaign run and compute its onset, growth-rate, and frequency summary."""
     ifn = run_ifn(data_dir, spec.run_num)
-    t_ds, stack_ds, shot_nums, parsed_puff = _read_downsampled_window(
-        ifn, spec.scope, spec.chan, max_shots=max_shots
-    )
+    # Where the onset reference is itself a P33 growth tip (12 of 22 runs), take the growth
+    # window from the same pass instead of reading the channel again.
+    growth_scope, growth_chans = GROWTH_CHANS.get(spec.run_num, (None, ()))
+    shared = spec.scope == growth_scope and spec.chan in growth_chans
+    windows, shot_nums, parsed_puff = _read_downsampled_windows(
+        ifn, spec.scope, spec.chan, ((TMIN_MS, TMAX_MS),) + ((GROWTH_T_READ_MS,) if shared else ()),
+        max_shots=max_shots)
+    t_ds, stack_ds = windows[0]
+    preread = {(spec.scope, spec.chan): (*windows[1], shot_nums)} if shared else None
     res = analyze_envelope_stack(t_ds, stack_ds)
     f0_hz = res["f_peak_hz"] if res["f_peak_snr"] >= F0_MIN_SNR else F0_FALLBACK_HZ
-    res.update(analyze_growth(spec.run_num, f0_hz, data_dir=data_dir, max_shots=max_shots))
+    res.update(analyze_growth(spec.run_num, f0_hz, data_dir=data_dir, max_shots=max_shots, preread=preread))
     res["shot_nums"] = shot_nums
     res["source_file"] = os.path.basename(ifn)
     res["group"] = spec.group
@@ -588,7 +617,6 @@ def load_onset_table(npz_path=None):
                 "t_onset_q25_ms": float(d[f"{r}__t_onset_q25_ms"]),
                 "t_onset_q75_ms": float(d[f"{r}__t_onset_q75_ms"]),
                 "peak_rel_rms_med": float(d[f"{r}__peak_rel_rms_med"]),
-                "gamma_med_s": float(d[f"{r}__gamma_med_s"]),
                 "growth_fit": (fit := _stored_growth(d, r)),
                 "growth": pool_growth([fit] if fit else []),
                 "f_win_tmin_ms": float(d[f"{r}__f_win_tmin_ms"]),

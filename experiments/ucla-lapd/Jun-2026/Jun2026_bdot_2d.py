@@ -123,6 +123,8 @@ DEFAULT_DC_OFF_WIN_MS = (4.98, 5.25)
 DEFAULT_DC_SENS_DUR_MS = (0.25, 0.40)         # post-step duration sweep for window-width sensitivity
 DEFAULT_DC_CENTER_XY_CM = (0.0, 0.0)          # Port-35 concentric electrode axis
 DC_ELECTRODE_RADII_CM = (2.54, 5.08, 7.62)    # 2", 4", 6" plate outer radii (1", 2", 3")
+DC_DISCS = ("2in", "4in", "6in")              # key stems of those footprints, same order
+DC_DBZ_LOCALIZED_MIN_FRAC = 0.25              # core-minus-wall dBz step must exceed this fraction of the wall step
 # Disc-shunt reference for the B-dot absolute scale: the only shunt steps saved at the B-dot runs'
 # 35 ms puff are Run 03's, at 800 G. No 600 G reference exists, so Run 31 gets NaN, not a cross-field ratio.
 DC_SHUNT_REF_RUN = "03"
@@ -675,19 +677,19 @@ def analyze_dc_bias_steps(
     bsgn = float(b_sign_z)
     pol_i_on = bool(np.isfinite(on["I_int"]) and (on["I_int"] < 0.0))
     pol_i_off = bool(np.isfinite(off["I_int"]) and (off["I_int"] > 0.0))
-    dbz_diff_on = float(on["dBz_core"] - on["dBz_wall"])
-    dbz_diff_off = float(off["dBz_core"] - off["dBz_wall"])
-    pol_bz_loc_on = bool(
-        np.isfinite(dbz_diff_on) and (bsgn * dbz_diff_on > 0.0)
-        and (abs(dbz_diff_on) > 0.25 * max(abs(float(on["dBz_wall"])), 1e-12))
-    )
-    pol_bz_loc_off = bool(
-        np.isfinite(dbz_diff_off) and (bsgn * dbz_diff_off < 0.0)
-        and (abs(dbz_diff_off) > 0.25 * max(abs(float(off["dBz_wall"])), 1e-12))
-    )
-    pol_bz_on = pol_bz_loc_on
-    pol_bz_off = pol_bz_loc_off
-    pol_ok = bool(pol_i_on and pol_i_off and pol_bz_on and pol_bz_off)
+
+    def _localized(step, sign):
+        """Core-minus-wall dBz of one step and whether it is a localized step of the expected sign."""
+        diff = float(step["dBz_core"] - step["dBz_wall"])
+        ok = bool(
+            np.isfinite(diff) and (sign * bsgn * diff > 0.0)
+            and (abs(diff) > DC_DBZ_LOCALIZED_MIN_FRAC * max(abs(float(step["dBz_wall"])), 1e-12))
+        )
+        return diff, ok
+
+    dbz_diff_on, pol_bz_loc_on = _localized(on, +1.0)
+    dbz_diff_off, pol_bz_loc_off = _localized(off, -1.0)
+    pol_ok = bool(pol_i_on and pol_i_off and pol_bz_loc_on and pol_bz_loc_off)
     pol_bz_sens_ok = bool(
         n_sens > 0
         and np.all(np.isfinite(sens_bz_on)) and np.all(bsgn * sens_bz_on > 0.0)
@@ -734,8 +736,9 @@ def analyze_dc_bias_steps(
         "polarity_i_off_ok": pol_i_off,
         "polarity_dbz_localized_on_ok": pol_bz_loc_on,
         "polarity_dbz_localized_off_ok": pol_bz_loc_off,
-        "polarity_dbz_on_ok": pol_bz_on,
-        "polarity_dbz_off_ok": pol_bz_off,
+        # The two values above again, under the key names older readers use.
+        "polarity_dbz_on_ok": pol_bz_loc_on,
+        "polarity_dbz_off_ok": pol_bz_loc_off,
         "polarity_consistent": pol_ok,
         "polarity_dbz_sens_consistent": pol_bz_sens_ok,
         "sens_dur_ms": sens_durs,
@@ -904,7 +907,7 @@ def analyze_run_dc_bias_steps(
     # Per footprint as well as in total: one total ratio cannot tell a gain error from current
     # that spreads between footprints or footprints centred off the column. On Run 26 the three
     # ratios are 0.37, 0.44, 1.8 (total 0.51), so the mismatch is not a single scale factor.
-    discs = ("2in", "4in", "6in")
+    discs = DC_DISCS
     shunt = dict.fromkeys(discs, np.nan)
     stab_p = os.path.join(data_dir, "stability_linear_jun2026.npz")
     field_matched = run_num in BDOT_2D_RUN_MAP and BDOT_2D_RUN_MAP[run_num].b0_g == DC_SHUNT_REF_B0_G
@@ -1370,22 +1373,15 @@ def print_summary(npz_path=None):
                     f"div/curl={float(d[dpfx+'div_curl_off']):.3f} (flip={float(d[dpfx+'div_curl_off_flipped']):.3f}) | "
                     f"dBz={float(d[dpfx+'dBz_core_off'])*b_scale:+.3f}/{float(d[dpfx+'dBz_wall_off'])*b_scale:+.3f} {b_unit} (core/wall)"
                 )
+                # NaN for a run with no field-matched shunt reference (Run 31, 600 G): no scale check to print.
                 if (dpfx + "bdot_over_shunt_ratio") in d.files and np.isfinite(float(d[dpfx + "bdot_over_shunt_ratio"])):
-                    disc_keys = [dpfx + f"bdot_over_shunt_{dn}_ratio" for dn in ("2in", "4in", "6in")]
-                    per_disc = (
-                        " | per disc 2in/4in/6in = " + "/".join(f"{float(d[k]):.2f}" for k in disc_keys)
-                        if all(k in d.files for k in disc_keys) else ""
-                    )
-                    # A product saved before the field-match rule holds a cross-field ratio for 600 G runs.
-                    cross_b0 = (
-                        "" if float(d[f"{r}__b0_g"]) == DC_SHUNT_REF_B0_G
-                        else f" [shunt reference is {DC_SHUNT_REF_B0_G:.0f} G: not field-matched]"
-                    )
+                    per_disc = "/".join(f"{float(d[dpfx + f'bdot_over_shunt_{dn}_ratio']):.2f}" for dn in DC_DISCS)
                     print(
                         f"        scale check: |I_int_on|/I_shunt(Run {DC_SHUNT_REF_RUN}) = "
                         f"{float(d[dpfx+'bdot_over_shunt_ratio']):.2f} "
                         f"(I_shunt={float(d[dpfx+'shunt_ref_I_tot_a']):.1f} A, "
-                        f"abs_scale_validated={bool(d[dpfx+'abs_scale_validated'])}){per_disc}{cross_b0}"
+                        f"abs_scale_validated={bool(d[dpfx+'abs_scale_validated'])})"
+                        f" | per disc {'/'.join(DC_DISCS)} = {per_disc}"
                     )
                 if (dpfx + "polarity_dbz_localized_on_ok") in d.files and not (
                     bool(d[dpfx + "polarity_dbz_localized_on_ok"]) and bool(d[dpfx + "polarity_dbz_localized_off_ok"])

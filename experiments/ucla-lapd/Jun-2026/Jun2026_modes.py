@@ -568,7 +568,7 @@ def build_dispersion_table(data_dir=DATA_DIR, *, r_cm=DISPERSION_R_CM,
     """
     onset_path = os.path.join(data_dir, jon.OUT_NAME)
     onset = jon.load_onset_table(onset_path)
-    by_puff = jon.campaign_growth_by_puff(onset_path, b0_g=800.0)
+    by_puff = jon.campaign_growth_by_puff(onset_path)
     prof_p = os.path.join(data_dir, jpr.OUT_NAME)
     mach_p = os.path.join(data_dir, jml.RESCALED_OUT_NAME)
     iv_to_mach = {v: k for k, v in jml.MACH_TO_IV.items()}
@@ -636,26 +636,23 @@ def build_dispersion_table(data_dir=DATA_DIR, *, r_cm=DISPERSION_R_CM,
                     v_th_r = -int(np.sign(b_sign_z or 1)) * er_r / (float(spec.b0_g) * 1e-4)
                     # f_doppler = m * v_theta / (2 * pi * r)
                     f_dop_r[j_r] = float(m * v_th_r / (2.0 * np.pi * rv * 1e-2))
-            f_pl_r = (f_lab_eval - f_dop_r) if unstable else np.full_like(r_prof, np.nan)
-            f_pl_r2 = float(f_pl_r[1]) if (r_prof.size > 1 and np.isfinite(f_pl_r[1])) else np.nan
+            f_pl_r = f_lab_eval - f_dop_r       # all NaN for a stable run (f_lab_eval is NaN)
+            f_pl_r2 = float(f_pl_r[DISPERSION_PROFILE_R_CM.index(2.0)])
+            # Corotation radius: first sign change of f_doppler(r) - f_lab, linearly interpolated.
+            # A NaN on either side compares False, so gaps and stable runs leave it NaN.
             r_corot = np.nan
-            if unstable and np.isfinite(f_lab_eval):
-                diff_f = f_dop_r - f_lab_eval
-                for j_r in range(r_prof.size - 1):
-                    if np.isfinite(diff_f[j_r]) and np.isfinite(diff_f[j_r + 1]) and diff_f[j_r] * diff_f[j_r + 1] <= 0.0 and diff_f[j_r] != diff_f[j_r + 1]:
-                        frac = -diff_f[j_r] / (diff_f[j_r + 1] - diff_f[j_r])
-                        r_corot = float(r_prof[j_r] + frac * (r_prof[j_r + 1] - r_prof[j_r]))
-                        break
+            diff_f = f_dop_r - f_lab_eval
+            for j_r in range(r_prof.size - 1):
+                if diff_f[j_r] * diff_f[j_r + 1] <= 0.0 and diff_f[j_r] != diff_f[j_r + 1]:
+                    frac = -diff_f[j_r] / (diff_f[j_r + 1] - diff_f[j_r])
+                    r_corot = float(r_prof[j_r] + frac * (r_prof[j_r + 1] - r_prof[j_r]))
+                    break
 
             rows[ir] = {
                 "gas_puff_ms": float(spec.gas_puff_ms),
                 "unstable": unstable,
                 "f_lab_hz": f_lab,
-                "gamma_s": gamma,
-                "gamma_state": str(pg.state),
-                "gamma_lower_bound_s": gamma_lb,
-                "gamma_lo_s": float(pg.lo_s),
-                "gamma_hi_s": float(pg.hi_s),
+                **pg.npz_fields("gamma"),
                 "gamma_over_omega": float(gamma / (2.0 * np.pi * f_lab)) if (unstable and np.isfinite(gamma) and f_lab > 0) else np.nan,
                 "gamma_over_omega_lower_bound": float(gamma_lb / (2.0 * np.pi * f_lab)) if (unstable and np.isfinite(gamma_lb) and f_lab > 0) else np.nan,
                 "f_doppler_exb_hz": d_exb["f_doppler_hz"],

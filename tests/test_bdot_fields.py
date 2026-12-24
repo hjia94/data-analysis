@@ -505,13 +505,7 @@ class TestBdotAndFields(unittest.TestCase):
         self.assertGreater(b_naive, 1.3 * b_true)
 
     def test_analyze_dc_bias_steps_rejects_uniform_dbz_offset(self):
-        import os
-        import sys
-        jdir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
-        )
-        if jdir not in sys.path:
-            sys.path.insert(0, jdir)
+        import jun2026_path  # noqa: F401
         import Jun2026_bdot_2d as jb2
 
         xs = np.linspace(-8.0, 8.0, 17)

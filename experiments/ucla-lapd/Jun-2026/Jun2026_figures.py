@@ -26,10 +26,7 @@ import numpy as np
 from data_analysis.io import open_lapd
 from data_analysis.plasma.flow import fit_exponential_relaxation
 from data_analysis.plasma.profiles import orbit_smeared_profile
-from data_analysis.plasma.stability import (
-    fit_smooth_radial_profile,
-    solve_radial_cylindrical_modes,
-)
+from data_analysis.plasma.stability import solve_radial_cylindrical_modes
 from data_analysis.signal.core import downsample_blockmean
 from data_analysis.utils import find_run_hdf5 as _run_hdf5
 from data_analysis.viz import (
@@ -809,11 +806,8 @@ def plot_shear_gating(
             x = pf[f"{ir}__x_cm"]
             xc = float(pf[f"{ir}__x_center_cm"])
             _, lam_ref = jst._extract_wall_state(pf, ir, rs, b0_g=float(b0_g))
-            ne_g, _ = fit_smooth_radial_profile(x, xc, pf[f"{ir}__ne"][:, rs], r_grid, min_width_cm=jst.DEFAULT_MIN_WIDTH_CM)
-            te_g, _ = fit_smooth_radial_profile(x, xc, pf[f"{ir}__Te"][:, rs], r_grid, min_width_cm=jst.DEFAULT_MIN_WIDTH_CM)
-            vp_g, _ = fit_smooth_radial_profile(x, xc, pf[f"{ir}__Vp"][:, rs], r_grid, min_width_cm=jst.DEFAULT_MIN_WIDTH_CM)
-            ne_g = np.maximum(ne_g, 1e10)
-            te_g = np.maximum(te_g, 0.1)
+            ne_g, te_g, vp_g = jst.fit_solver_profiles(
+                x, xc, *(pf[f"{ir}__{q}"][:, rs] for q in ("ne", "Te", "Vp")), r_grid)
 
             r_no = solve_radial_cylindrical_modes(
                 r_grid, ne_g, te_g, vp_g, b0_g=float(b0_g), m=-1, model="cwm_sheath",

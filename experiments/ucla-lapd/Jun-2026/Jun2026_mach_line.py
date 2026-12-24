@@ -34,6 +34,7 @@ from tqdm import tqdm
 
 import Jun2026_IV as jiv
 import Jun2026_mach_flow as jmf
+import Jun2026_onset as jon
 from data_analysis.io import open_lapd, parse_shunts, position_shots
 from data_analysis.io.probe_map import mach_tip_channels
 from data_analysis.plasma.flow import (antisymmetric_rotation_profile,
@@ -328,6 +329,7 @@ def batch_all(data_dir=DATA_DIR, mapping=None, overwrite=False):
 RESCALED_OUT_NAME = "mach_line_rescaled_jun2026.npz"
 SHEAR_ANNULUS_R_CM = (3.0, 6.0)     # outer antisymmetric dipole band [cm]
 INNER_WALL_R_CM = (1.5, 4.0)        # hollowing-boundary band [cm]
+REF_BIN_BIAS_ON_TOL_MS = -0.05      # a Mach bin starting earlier than this (re bias turn-on) mixes pre-bias flow in
 DEFAULT_X_CENTER_CM = 1.0
 DEFAULT_B0_G = 800.0
 
@@ -535,29 +537,16 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
 
     # Load campaign instability growth rate (undisturbed P33 at r ~ 4 cm, 800 G) and
     # per-run onset timing from onset_summary_jun2026.npz.
-    gamma_instab = np.nan
-    gamma_state = "unmeasured"
-    gamma_lb = np.nan
-    gamma_lo = np.nan
-    gamma_hi = np.nan
+    pg = jon.pool_growth([])
     t_onset_ms = np.nan
     onset_path = onset_npz or os.path.join(data_dir, "onset_summary_jun2026.npz")
     onset_file = ""
     if os.path.isfile(onset_path):
-        import Jun2026_onset as jon
-
         onset_file = os.path.basename(onset_path)
         with np.load(onset_path) as od:
             if f"{iv_run}__t_onset_med_ms" in od.files:
                 t_onset_ms = float(od[f"{iv_run}__t_onset_med_ms"])
-        by_puff = jon.campaign_growth_by_puff(onset_path, b0_g=800.0)
-        pg = by_puff.get(float(iv["gas_puff_ms"]))
-        if pg is not None:
-            gamma_instab = float(pg.gamma_s)
-            gamma_state = str(pg.state)
-            gamma_lb = float(pg.lower_bound_s)
-            gamma_lo = float(pg.lo_s)
-            gamma_hi = float(pg.hi_s)
+        pg = jon.campaign_growth_by_puff(onset_path).get(float(iv["gas_puff_ms"]), pg)
 
     # Select reference pre-onset Mach bin matched to the paired IV run's ref_sweep_idx
     # (or last finite bias-on bin if ref_sweep_idx is unavailable).
@@ -574,13 +563,13 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
     hits = np.flatnonzero((swp_idx == ref_swp) & np.any(np.isfinite(vY), axis=0))
     if hits.size > 0:
         ref_bin = int(hits[0])
-        b_lo, b_hi = _bin_span(ref_bin)
-        if np.isfinite(b_lo) and b_lo < -0.05 and (ref_bin + 1) < t_ms.size:
-            nb_lo, nb_hi = _bin_span(ref_bin + 1)
-            has_next = bool(np.any(np.isfinite(vY[:, ref_bin + 1])))
-            pre_on = (not np.isfinite(t_onset_ms)) or (float(t_ms[ref_bin + 1]) < t_onset_ms)
-            if has_next and np.isfinite(nb_lo) and nb_lo >= -0.05 and pre_on:
-                ref_bin = ref_bin + 1
+        nxt = ref_bin + 1
+        # An unknown (NaN) bin edge compares False and never advances; an unknown onset never blocks.
+        if (_bin_span(ref_bin)[0] < REF_BIN_BIAS_ON_TOL_MS and nxt < t_ms.size
+                and _bin_span(nxt)[0] >= REF_BIN_BIAS_ON_TOL_MS
+                and np.any(np.isfinite(vY[:, nxt]))
+                and (not np.isfinite(t_onset_ms) or float(t_ms[nxt]) < t_onset_ms)):
+            ref_bin = nxt
     else:
         fin_on = np.flatnonzero((t_ms >= 0.0) & np.any(np.isfinite(vY), axis=0))
         ref_bin = int(fin_on[-1]) if fin_on.size > 0 else -1
@@ -629,11 +618,7 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
         "ref_bin_prebias_frac": ref_bin_prebias_frac,
         "ref_iv_swp_idx": int(swp_idx[ref_bin]) if ref_bin >= 0 else -1,
         "t_onset_iv_ms": t_onset_ms,
-        "gamma_instab_s": gamma_instab,
-        "gamma_instab_state": gamma_state,
-        "gamma_instab_lower_bound_s": gamma_lb,
-        "gamma_instab_lo_s": gamma_lo,
-        "gamma_instab_hi_s": gamma_hi,
+        **pg.npz_fields("gamma_instab"),
         **rescaled,
     }
 
@@ -683,8 +668,8 @@ def rescale_line_with_iv(mach_run, data_dir=DATA_DIR, *, profiles_npz=None,
             "ref_gamma_E_dv_ann_s": ge_dv_ann,
             "ref_gamma_E_ExB_ann_s": ge_exb_ann,
             "ref_gamma_E_ExB_wall_s": ge_exb_wall,
-            "ref_ratio_gammaE_to_gamma": _ratio(ge_mach_ann, gamma_instab),
-            "ref_ratio_gammaE_to_gamma_upper": _ratio(ge_mach_ann, gamma_lb),
+            "ref_ratio_gammaE_to_gamma": _ratio(ge_mach_ann, pg.gamma_s),
+            "ref_ratio_gammaE_to_gamma_upper": _ratio(ge_mach_ann, pg.lower_bound_s),
         })
     return out
 

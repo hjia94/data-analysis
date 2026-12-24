@@ -151,13 +151,7 @@ class TestTurbulenceHelpers(unittest.TestCase):
         self.assertTrue(np.isfinite(st_raw.biphase_deg))
 
     def test_eich_manz_ratio_divides_energy_rate_by_two_gamma(self):
-        import os
-        import sys
-        jdir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
-        )
-        if jdir not in sys.path:
-            sys.path.insert(0, jdir)
+        import jun2026_path  # noqa: F401
         import Jun2026_turbulence as jt
 
         r_mids = np.array([2.0, 3.0, 4.0, 5.0])

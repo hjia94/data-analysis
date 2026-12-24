@@ -553,16 +553,14 @@ def analyze_growth_vs_sat_crossphase(data_dir=DATA_DIR, *, max_shots=60,
             ("i2_i4", i2_g, i4_g),  # same-scope control!
         )
         for tag, sa, sb in pairs:
-            plv_g, phi_g, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=m_grow)
-            plv_e, phi_e, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=m_early)
-            plv_s, phi_s, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=m_late)
+            def _locked_phase(mask):
+                """``(plv, phase_deg)`` over ``mask``, the phase NaN where the pair is not phase-locked."""
+                plv, phi, _ = amplitude_normalized_cross_phase(sa, sb, TARGET_FS_TRANSPORT_HZ, f_band, mask=mask)
+                return plv, (phi if np.isfinite(plv) and plv >= PLV_MIN_LOCK else np.nan)
 
-            if not (np.isfinite(plv_g) and plv_g >= PLV_MIN_LOCK):
-                phi_g = np.nan
-            if not (np.isfinite(plv_e) and plv_e >= PLV_MIN_LOCK):
-                phi_e = np.nan
-            if not (np.isfinite(plv_s) and plv_s >= PLV_MIN_LOCK):
-                phi_s = np.nan
+            plv_g, phi_g = _locked_phase(m_grow)
+            plv_e, phi_e = _locked_phase(m_early)
+            plv_s, phi_s = _locked_phase(m_late)
 
             shift_gs = _wrap_deg(phi_s - phi_g) if (np.isfinite(phi_s) and np.isfinite(phi_g)) else np.nan
             shift_es = _wrap_deg(phi_s - phi_e) if (np.isfinite(phi_s) and np.isfinite(phi_e)) else np.nan
@@ -1135,41 +1133,30 @@ def analyze_run32_transport_and_reynolds(data_dir=DATA_DIR, *, cal_npz=None,
     )
 
     # +-0.25 cm center-shift sensitivity for Mach-derived mean-flow shear transfer
-    cs_band = np.asarray(em_res["cs1_band_m_s"], dtype=float)
-    r_m_arr = r_mids * 1e-2
-    w_mass = np.where(np.isfinite(ne_band) & (ne_band > 0.0), ne_band, np.nan)
     p_sh_shifts, g_sh_shifts = [], []
     for dx_s, dy_s in ((0.0, 0.0), (0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)):
         rr_s = np.hypot(px_n - (cx + dx_s), py_n - (cy + dy_s))
         _, mth_s = polar_components(dmx_m, dmy_m, px_n, py_n, (cx + dx_s, cy + dy_s))
-        mb_s = np.array([
-            float(np.median(mth_s[(rr_s >= r0) & (rr_s < r1) & np.isfinite(mth_s)]))
-            if np.any((rr_s >= r0) & (rr_s < r1) & np.isfinite(mth_s)) else np.nan
-            for r0, r1 in bands
-        ], dtype=float)
-        p_s = reynolds_shear_production(r_mids, rs_f0_band, mb_s)
-        p_sh_shifts.append(float(p_s.p_shear_integrated))
-        v_ms = mb_s * cs_band
-        ok_v = np.isfinite(v_ms) & np.isfinite(r_m_arr) & (r_m_arr > 0.0)
-        gE_s = np.full_like(r_m_arr, np.nan)
-        if int(np.sum(ok_v)) >= 2:
-            gE_s[ok_v] = r_m_arr[ok_v] * np.gradient(v_ms[ok_v] / r_m_arr[ok_v], r_m_arr[ok_v])
-        p_em_s = rs_f0_band * (cs_band ** 2) * gE_s
-        et_p_s = et_f0_band * (cs_band ** 2)
-        ok_e = np.isfinite(p_em_s) & np.isfinite(et_p_s) & np.isfinite(w_mass) & (et_p_s > 0.0)
-        if int(np.sum(ok_e)) >= 2:
-            den_e = float(trapezoid(w_mass[ok_e] * et_p_s[ok_e] * r_m_arr[ok_e], r_m_arr[ok_e]))
-            g_sh_shifts.append(float(trapezoid(w_mass[ok_e] * p_em_s[ok_e] * r_m_arr[ok_e], r_m_arr[ok_e]) / den_e) if den_e > 0.0 else np.nan)
-    p_sh_arr = np.asarray(p_sh_shifts, dtype=float)
-    g_sh_arr = np.asarray(g_sh_shifts, dtype=float)
-    p_sh_fin = p_sh_arr[np.isfinite(p_sh_arr)]
-    g_sh_fin = g_sh_arr[np.isfinite(g_sh_arr)]
-    p_sh_min = float(p_sh_fin.min()) if p_sh_fin.size else np.nan
-    p_sh_max = float(p_sh_fin.max()) if p_sh_fin.size else np.nan
-    p_sh_flips = bool(p_sh_fin.size >= 2 and (p_sh_min < 0.0 < p_sh_max))
-    g_sh_min = float(g_sh_fin.min()) if g_sh_fin.size else np.nan
-    g_sh_max = float(g_sh_fin.max()) if g_sh_fin.size else np.nan
-    g_sh_flips = bool(g_sh_fin.size >= 2 and (g_sh_min < 0.0 < g_sh_max))
+        mb_s = np.full(len(bands), np.nan)
+        for bi, (r0, r1) in enumerate(bands):
+            in_band = (rr_s >= r0) & (rr_s < r1) & np.isfinite(mth_s)
+            if np.any(in_band):
+                mb_s[bi] = float(np.median(mth_s[in_band]))
+        p_sh_shifts.append(float(reynolds_shear_production(r_mids, rs_f0_band, mb_s).p_shear_integrated))
+        g_sh_shifts.append(_eich_manz_shear_transfer(
+            r_mids, mb_s, rs_f0_band, rs_bb_band, et_f0_band, et_bb_band,
+            te_band, ne_band, er_band, b0_g=800.0,
+        )["gamma_sh_mach_f0_s"])
+
+    def _finite_span(vals):
+        fin = np.asarray(vals, dtype=float)
+        fin = fin[np.isfinite(fin)]
+        return (float(fin.min()), float(fin.max())) if fin.size else (np.nan, np.nan)
+
+    p_sh_min, p_sh_max = _finite_span(p_sh_shifts)
+    g_sh_min, g_sh_max = _finite_span(g_sh_shifts)
+    p_sh_flips = bool(p_sh_min < 0.0 < p_sh_max)
+    g_sh_flips = bool(g_sh_min < 0.0 < g_sh_max)
 
     # Finite-probe-size grad(n) artifact benchmark for typical Mach tip separations d = 0.3, 0.5 cm.
     # Under Hutchinson's law M = -K_H * ln(I_+ / (kappa I_-)) with K_H = M_c = 0.45:

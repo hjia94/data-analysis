@@ -64,6 +64,8 @@ DEFAULT_B_SIGN_Z = +1
 DEFAULT_N_NODES = 24
 DEFAULT_R_GRID_CM = np.linspace(0.5, 12.0, 24)
 DEFAULT_MIN_WIDTH_CM = 2.4        # smooth radial fit lower bound (prevents r->0 spikes)
+SOLVER_NE_FLOOR_CM3 = 1e10        # floors on the fitted profiles: the radial solver divides by ne and Te
+SOLVER_TE_FLOOR_EV = 0.1
 KH_SENSITIVITY_MIN_WIDTHS_CM = (1.5, 2.0, 2.4, 3.0)
 KH_SPLINE_SMOOTHING = 0.5         # quartic spline smoothing factor s on symmetrized Vp(r)
 # |m| = 1 pure KH is neutral for every Vp(r) (Rayleigh), so the shear-instability test runs on |m| >= 2.
@@ -75,10 +77,11 @@ GRID_CONV_REL_TOL = 0.15
 # Port-35 concentric disc electrode geometry & biasscope current-shunt factor
 # (confirmed from HDF5 run descriptions: diameters 2", 4", 6", 8", 10"; shunts 1 V / 100 A).
 BIASSCOPE_SHUNT_A_PER_V = 100.0
+DISC_RADII_M = {"2in": 0.0254, "4in": 0.0508, "6in": 0.0762}   # outer radius of each disc or annulus
 DISC_AREAS_M2 = {
-    "2in": float(np.pi * (0.0254 ** 2)),
-    "4in": float(np.pi * ((0.0508 ** 2) - (0.0254 ** 2))),
-    "6in": float(np.pi * ((0.0762 ** 2) - (0.0508 ** 2))),
+    "2in": float(np.pi * (DISC_RADII_M["2in"] ** 2)),
+    "4in": float(np.pi * ((DISC_RADII_M["4in"] ** 2) - (DISC_RADII_M["2in"] ** 2))),
+    "6in": float(np.pi * ((DISC_RADII_M["6in"] ** 2) - (DISC_RADII_M["4in"] ** 2))),
 }
 BIASSCOPE_PRE_MS = (8.0, 11.5)    # pre-bias baseline in discharge-start scope time
 BIASSCOPE_DC_MS = (13.0, 16.5)    # bias-on DC plateau (1.0-4.5 ms bias-relative)
@@ -152,16 +155,22 @@ def _kh_spline_sensitivity(x_cm, x_center_cm, vp_x, r_grid_cm, ne_g, te_g, *,
     return float(res["gamma_s"])
 
 
+def fit_solver_profiles(x_cm, x_center_cm, ne_x, te_x, vp_x, r_grid_cm):
+    """Smooth ``ne``, ``Te``, ``Vp`` scans onto ``r_grid_cm`` for the radial solver -> ``(ne_g, te_g, vp_g)``, ne and Te floored."""
+    ne_g, te_g, vp_g = (
+        fit_smooth_radial_profile(x_cm, x_center_cm, y, r_grid_cm, min_width_cm=DEFAULT_MIN_WIDTH_CM)[0]
+        for y in (ne_x, te_x, vp_x)
+    )
+    return np.maximum(ne_g, SOLVER_NE_FLOOR_CM3), np.maximum(te_g, SOLVER_TE_FLOOR_EV), vp_g
+
+
 def _radial_growth_on_refined_grids(x_cm, x_center_cm, ne_x, te_x, vp_x, r_grid_cm, **solver_kw):
     """Radial-mode ``gamma_s`` with profiles re-fitted on ``GRID_CONV_FACTORS`` x the points of ``r_grid_cm`` -> list."""
     out = []
     for fac in GRID_CONV_FACTORS:
         rg = np.linspace(r_grid_cm[0], r_grid_cm[-1], fac * len(r_grid_cm))
-        ne_f, te_f, vp_f = (
-            fit_smooth_radial_profile(x_cm, x_center_cm, y, rg, min_width_cm=DEFAULT_MIN_WIDTH_CM)[0]
-            for y in (ne_x, te_x, vp_x)
-        )
-        res = solve_radial_cylindrical_modes(rg, np.maximum(ne_f, 1e10), np.maximum(te_f, 0.1), vp_f, **solver_kw)
+        res = solve_radial_cylindrical_modes(
+            rg, *fit_solver_profiles(x_cm, x_center_cm, ne_x, te_x, vp_x, rg), **solver_kw)
         out.append(float(res["gamma_s"]))
     return out
 
@@ -279,20 +288,8 @@ def analyze_puff_scan(data_dir=DATA_DIR, *, l_par_m=DEFAULT_L_PAR_M,
             # 4. 1-D Radial cylindrical modes on smooth near-onset profiles
             x = pf[f"{rnum}__x_cm"]
             xc = float(pf[f"{rnum}__x_center_cm"])
-            ne_g, _ = fit_smooth_radial_profile(
-                x, xc, pf[f"{rnum}__ne"][:, near_swp], r_grid_cm,
-                min_width_cm=DEFAULT_MIN_WIDTH_CM,
-            )
-            te_g, _ = fit_smooth_radial_profile(
-                x, xc, pf[f"{rnum}__Te"][:, near_swp], r_grid_cm,
-                min_width_cm=DEFAULT_MIN_WIDTH_CM,
-            )
-            vp_g, _ = fit_smooth_radial_profile(
-                x, xc, pf[f"{rnum}__Vp"][:, near_swp], r_grid_cm,
-                min_width_cm=DEFAULT_MIN_WIDTH_CM,
-            )
-            ne_g = np.maximum(ne_g, 1e10)
-            te_g = np.maximum(te_g, 0.1)
+            ne_near, te_near, vp_near = (pf[f"{rnum}__{q}"][:, near_swp] for q in ("ne", "Te", "Vp"))
+            ne_g, te_g, vp_g = fit_solver_profiles(x, xc, ne_near, te_near, vp_near, r_grid_cm)
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)  # the |m|=1 theorem warning; kept as rad_kh_m1_trivial
@@ -304,7 +301,6 @@ def analyze_puff_scan(data_dir=DATA_DIR, *, l_par_m=DEFAULT_L_PAR_M,
             # over the fit-width scan and the smoothing spline. A non-zero maximum is not a KH
             # detection: every 2-Gaussian width gives zero, and only the spline goes unstable
             # (m=-2 at 24-25 ms, 4-7 ms^-1), swinging 0-11 ms^-1 with its smoothing factor.
-            vp_near = pf[f"{rnum}__Vp"][:, near_swp]
             vp_width_fits = [
                 fit_smooth_radial_profile(x, xc, vp_near, r_grid_cm, min_width_cm=mw)[0]
                 for mw in KH_SENSITIVITY_MIN_WIDTHS_CM
@@ -341,19 +337,12 @@ def analyze_puff_scan(data_dir=DATA_DIR, *, l_par_m=DEFAULT_L_PAR_M,
             # Grid-convergence check: inviscid E x B shear leaves a Case-van Kampen continuum whose
             # discrete growth rate scales with dr. rel_gdiff = largest step between successive grids.
             g_grid = [float(rad_cwm_sh_cent["gamma_s"])] + _radial_growth_on_refined_grids(
-                x, xc, pf[f"{rnum}__ne"][:, near_swp], pf[f"{rnum}__Te"][:, near_swp], vp_near,
-                r_grid_cm, **sh_cent_kw,
-            )
+                x, xc, ne_near, te_near, vp_near, r_grid_cm, **sh_cent_kw)
             rel_gdiff = max(abs(b - a) / max(abs(a), 1.0) for a, b in zip(g_grid, g_grid[1:]))
 
             # Experimental reference values (campaign pooled growth rate at 800 G)
             f_lab_exp = float(of[f"{rnum}__f_peak_hz"])
-            pg = by_puff.get(float(spec.gas_puff_ms))
-            gamma_exp = float(pg.gamma_s) if pg is not None else np.nan
-            gamma_state = str(pg.state) if pg is not None else "unmeasured"
-            gamma_lb = float(pg.lower_bound_s) if pg is not None else np.nan
-            gamma_lo = float(pg.lo_s) if pg is not None else np.nan
-            gamma_hi = float(pg.hi_s) if pg is not None else np.nan
+            pg = by_puff.get(float(spec.gas_puff_ms), jon.pool_growth([]))
             unstable = bool(np.isfinite(of[f"{rnum}__t_onset_med_ms"]))
             f_pl_exp = float(mf[f"disp__{rnum}__f_plasma_exb_hz"])
 
@@ -371,18 +360,13 @@ def analyze_puff_scan(data_dir=DATA_DIR, *, l_par_m=DEFAULT_L_PAR_M,
                 "exp_unstable": unstable,
                 "exp_f_lab_hz": f_lab_exp,
                 "exp_f_plasma_exb_hz": f_pl_exp,
-                "exp_gamma_s": gamma_exp,
-                "exp_gamma_state": gamma_state,
-                "exp_gamma_lower_bound_s": gamma_lb,
-                "exp_gamma_lo_s": gamma_lo,
-                "exp_gamma_hi_s": gamma_hi,
+                **pg.npz_fields("exp_gamma"),
                 "local_cwm_f_hz": float(w_loc_cwm.real / (2.0 * np.pi)),
                 "local_cwm_gamma_s": float(w_loc_cwm.imag),
                 "rad_kh_f_lab_hz": rad_kh["f_lab_hz"],
                 "rad_kh_gamma_s": rad_kh["gamma_s"],
                 "rad_kh_m1_trivial": bool(rad_kh["kh_m1_theorem_trivial"]),
-                "rad_kh_m2_gamma_s": kh_gamma[-2],
-                "rad_kh_m3_gamma_s": kh_gamma[-3],
+                **{f"rad_kh_m{-m_kh}_gamma_s": g for m_kh, g in kh_gamma.items()},
                 "rad_kh_m23_sens_max_gamma_s": kh_max_gamma,
                 "rad_cwm_nosh_f_lab_hz": rad_cwm_nosh["f_lab_hz"],
                 "rad_cwm_nosh_gamma_s": rad_cwm_nosh["gamma_s"],
@@ -1353,9 +1337,7 @@ def print_summary(npz_path=None):
             n_t = float(d[f"puff__{r}__near_sweep_t_ms"])
             n_reg = str(d[f"puff__{r}__near_sweep_regime"])
             n_tag = f"{n_t:4.2f}({'S' if n_reg == 'straddling' else 'P'})"
-            # A product saved before the scan moved off m = -1 lacks this key; its old scan tested nothing.
-            kh_key = f"puff__{r}__rad_kh_m23_sens_max_gamma_s"
-            kh_s = f"{float(d[kh_key]) * 1e-3:+7.3f}" if kh_key in d.files else f"{'rerun':>7}"
+            kh_s = f"{float(d[f'puff__{r}__rad_kh_m23_sens_max_gamma_s']) * 1e-3:+7.3f}"
             c_ref = _fmt_cwm(
                 float(d[f"puff__{r}__ax_cwm_ref_f_hz"]),
                 float(d[f"puff__{r}__ax_cwm_ref_gamma_s"]),
@@ -1381,30 +1363,20 @@ def print_summary(npz_path=None):
               "min_width=1.5..3.0 cm & spline(s=0.5)")
         print("  Note: m=-1 pure 2-D incompressible Rayleigh KH is identically neutral by theorem (NOT an empirical test on Vp(r)).")
         print("  Note: KH depends on Vp'''(r) and cannot exclude unresolved shear layers narrower than the 1 cm scan spacing.")
-        if any(f"puff__{s.run_num}__rad_kh_m2_gamma_s" in d.files for s in jpr.PROFILE_RUNS):
-            m23 = [
-                f"{s.run_num}:({float(d[f'puff__{s.run_num}__rad_kh_m2_gamma_s'])*1e-3:+.2f},"
-                f"{float(d[f'puff__{s.run_num}__rad_kh_m3_gamma_s'])*1e-3:+.2f})"
-                for s in jpr.PROFILE_RUNS
-                if f"puff__{s.run_num}__rad_kh_m2_gamma_s" in d.files
-            ]
-            print("  Pure KH (m=-2, m=-3) [ms^-1]: " + " ".join(m23))
-        if any(f"puff__{s.run_num}__rad_cwm_sh_cent_converged" in d.files for s in jpr.PROFILE_RUNS):
-            # A product saved with the N -> 2N check only has no 4x key; its flag passes Runs 03/04 falsely.
-            grid_keys = [k for k in ("gamma_s", "gamma_2x_s", "gamma_4x_s")
-                         if any(f"puff__{s.run_num}__rad_cwm_sh_cent_{k}" in d.files for s in jpr.PROFILE_RUNS)]
+        runs = [s.run_num for s in jpr.PROFILE_RUNS if f"puff__{s.run_num}__gas_puff_ms" in d.files]
+        if runs:
+            print("  Pure KH (m=-2, m=-3) [ms^-1]: " + " ".join(
+                f"{r}:({float(d[f'puff__{r}__rad_kh_m2_gamma_s'])*1e-3:+.2f},"
+                f"{float(d[f'puff__{r}__rad_kh_m3_gamma_s'])*1e-3:+.2f})" for r in runs))
             conv = [
-                (s.run_num,
-                 [float(d[f"puff__{s.run_num}__rad_cwm_sh_cent_{k}"]) * 1e-3 for k in grid_keys],
-                 bool(d[f"puff__{s.run_num}__rad_cwm_sh_cent_converged"]))
-                for s in jpr.PROFILE_RUNS
-                if f"puff__{s.run_num}__rad_cwm_sh_cent_converged" in d.files
+                (r,
+                 [float(d[f"puff__{r}__rad_cwm_sh_cent_{k}"]) * 1e-3 for k in ("gamma_s", "gamma_2x_s", "gamma_4x_s")],
+                 bool(d[f"puff__{r}__rad_cwm_sh_cent_converged"]))
+                for r in runs
             ]
             n_ok = sum(1 for *_, ok in conv if ok)
             tag = "CONVERGED" if n_ok == len(conv) else f"NOT CONVERGED ({n_ok}/{len(conv)} < {GRID_CONV_REL_TOL:.0%})"
-            grids = " -> ".join(["N", "2N", "4N"][:len(grid_keys)])
-            stale = "" if "gamma_4x_s" in grid_keys else " [one refinement only: rerun for the 4N check]"
-            print(f"  Grid-conv check Rad +Sh+Cent (N={DEFAULT_N_NODES}; {grids}): {tag}{stale} | " +
+            print(f"  Grid-conv check Rad +Sh+Cent (N={DEFAULT_N_NODES}; N -> 2N -> 4N): {tag} | " +
                   " ".join(f"{r}:" + "->".join(f"{g:+.2f}" for g in gs) for r, gs, _ in conv))
 
         print("\n=== 2. Damping & Radial E x B Flow-Shear Stabilization ===")

@@ -268,13 +268,7 @@ class TestBispectral(unittest.TestCase):
         self.assertTrue(np.all(f3_pos >= 7 * df - 1e-6))
 
     def test_lookup_triad_neighborhood_recovers_off_bin_coupling(self):
-        import os
-        import sys
-        jdir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "experiments", "ucla-lapd", "Jun-2026")
-        )
-        if jdir not in sys.path:
-            sys.path.insert(0, jdir)
+        import jun2026_path  # noqa: F401
         import Jun2026_bicoherence as jbc
 
         dt = 1e-5
